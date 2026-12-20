@@ -1,0 +1,88 @@
+name: "Warmup MuseScore Windows Cache"
+
+on:
+  schedule:
+    # Run twice a week on Monday and Thursday at 03:00 JST (Sunday and Wednesday 18:00 UTC)
+    - cron: "0 18 * * 0,3"
+  workflow_dispatch:
+    inputs:
+      sync_upstream:
+        description: "Sync fork main branch with upstream before triggering build"
+        type: boolean
+        default: true
+      platforms:
+        description: "Platforms passed to build_windows.yml"
+        type: string
+        default: "windows_x64"
+      cleanup_old_ccache:
+        description: "Delete superseded Windows-X64 ccache entries on main (keeps latest 1)"
+        type: boolean
+        default: true
+
+concurrency:
+  group: musescore-ci-warmup
+  cancel-in-progress: false
+
+env:
+  TARGET_REPO: "bakajikara/MuseScore"
+  TARGET_BRANCH: "main"
+
+jobs:
+  warmup:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify dispatch token
+        env:
+          GH_TOKEN: ${{ secrets.MUSESCORE_DISPATCH_TOKEN }}
+        run: |
+          if [ -z "${GH_TOKEN}" ]; then
+            echo "::error::Secret MUSESCORE_DISPATCH_TOKEN is not configured. See README.md for setup instructions."
+            exit 1
+          fi
+
+      - name: Sync fork main with upstream
+        if: github.event_name == 'schedule' || inputs.sync_upstream
+        env:
+          GH_TOKEN: ${{ secrets.MUSESCORE_DISPATCH_TOKEN }}
+        run: |
+          # Continues even if the token lacks Contents write permission or merge-upstream is not fast-forward
+          if ! gh api -X POST "repos/${TARGET_REPO}/merge-upstream" -f branch="${TARGET_BRANCH}"; then
+            echo "::warning::Skipped upstream sync (missing Contents permission or branch requires manual sync)"
+          fi
+
+      - name: Cleanup superseded ccache entries on main
+        if: github.event_name == 'schedule' || inputs.cleanup_old_ccache
+        env:
+          GH_TOKEN: ${{ secrets.MUSESCORE_DISPATCH_TOKEN }}
+        run: |
+          # Keep the latest Windows-X64 ccache entry on main and remove older generations
+          OLD_IDS=$(gh api \
+            "repos/${TARGET_REPO}/actions/caches?ref=refs/heads/${TARGET_BRANCH}&per_page=100" \
+            --jq '.actions_caches | map(select(.key | startswith("Windows-X64-ccache-"))) | sort_by(.created_at) | reverse | .[1:][].id')
+
+          if [ -z "${OLD_IDS}" ]; then
+            echo "No old ccache entries to delete."
+          else
+            while IFS= read -r cache_id; do
+              if [ -n "${cache_id}" ]; then
+                echo "Deleting old ccache entry: ${cache_id}"
+                if ! gh api -X DELETE "repos/${TARGET_REPO}/actions/caches/${cache_id}"; then
+                  echo "::warning::Failed to delete cache ${cache_id}"
+                fi
+              fi
+            done <<< "${OLD_IDS}"
+          fi
+
+      - name: Trigger Build Windows on main
+        env:
+          GH_TOKEN: ${{ secrets.MUSESCORE_DISPATCH_TOKEN }}
+          PLATFORMS: ${{ inputs.platforms || 'windows_x64' }}
+        run: |
+          # Trigger devel build with publishing disabled to refresh ccache and Qt cache on main
+          gh workflow run build_windows.yml \
+            -R "${TARGET_REPO}" \
+            --ref "${TARGET_BRANCH}" \
+            -f platforms="${PLATFORMS}" \
+            -f build_mode="devel" \
+            -f publish="off"
+          echo "Triggered build_windows.yml on ${TARGET_REPO}@${TARGET_BRANCH} (platforms=${PLATFORMS})"
