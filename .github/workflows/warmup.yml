@@ -40,8 +40,28 @@ jobs:
             exit 1
           fi
 
+      - name: Check for active builds on main
+        env:
+          GH_TOKEN: ${{ secrets.MUSESCORE_DISPATCH_TOKEN }}
+        run: |
+          # Avoid canceling an in-progress run triggered by build_windows.yml concurrency settings
+          ACTIVE_RUNS=$(gh run list \
+            -R "${TARGET_REPO}" \
+            --workflow build_windows.yml \
+            --branch "${TARGET_BRANCH}" \
+            --limit 10 \
+            --json databaseId,status \
+            --jq '[.[] | select(.status != "completed")] | map(.databaseId | tostring) | join(", ")')
+
+          if [ -n "${ACTIVE_RUNS}" ]; then
+            echo "::notice::Skipping warmup because build_windows.yml already has active run(s) on ${TARGET_BRANCH}: ${ACTIVE_RUNS}"
+            echo "SKIP_WARMUP=true" >> "${GITHUB_ENV}"
+          else
+            echo "SKIP_WARMUP=false" >> "${GITHUB_ENV}"
+          fi
+
       - name: Sync fork main with upstream
-        if: github.event_name == 'schedule' || inputs.sync_upstream
+        if: env.SKIP_WARMUP != 'true' && (github.event_name == 'schedule' || inputs.sync_upstream)
         env:
           GH_TOKEN: ${{ secrets.MUSESCORE_DISPATCH_TOKEN }}
         run: |
@@ -51,7 +71,7 @@ jobs:
           fi
 
       - name: Cleanup superseded ccache entries on main
-        if: github.event_name == 'schedule' || inputs.cleanup_old_ccache
+        if: env.SKIP_WARMUP != 'true' && (github.event_name == 'schedule' || inputs.cleanup_old_ccache)
         env:
           GH_TOKEN: ${{ secrets.MUSESCORE_DISPATCH_TOKEN }}
         run: |
@@ -74,6 +94,7 @@ jobs:
           fi
 
       - name: Trigger Build Windows on main
+        if: env.SKIP_WARMUP != 'true'
         env:
           GH_TOKEN: ${{ secrets.MUSESCORE_DISPATCH_TOKEN }}
           PLATFORMS: ${{ inputs.platforms || 'windows_x64' }}
