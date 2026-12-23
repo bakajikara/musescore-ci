@@ -490,7 +490,7 @@ jobs:
               map(select(.name | test("^build \\(shard [1-9][0-9]*/")))
               | map(select(.status == "completed" and .conclusion != "success"))
               | length
-            ')
+            ' | tr -d '\r')
             if [ "$FAILED" -gt 0 ]; then
               echo "::error::One or more helper shards failed."
               exit 1
@@ -500,7 +500,7 @@ jobs:
               map(select(.name | test("^build \\(shard [1-9][0-9]*/")))
               | map(select(.status == "completed" and .conclusion == "success"))
               | length
-            ')
+            ' | tr -d '\r')
             echo "Helper shards completed: ${DONE} / ${EXPECTED}"
             if [ "$DONE" -ge "$EXPECTED" ]; then
               break
@@ -513,7 +513,7 @@ jobs:
           mkdir -p "$SHARD_DIR"
 
           ARTIFACT_NAMES=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts?per_page=100" \
-            --jq '.artifacts[] | select(.name | startswith("ccache-shard-")) | .name')
+            --jq '.artifacts[] | select(.name | startswith("ccache-shard-")) | .name' | tr -d '\r')
 
           MERGED=0
           for name in $ARTIFACT_NAMES; do
@@ -558,8 +558,8 @@ jobs:
         run: |
           set -euo pipefail
           ccache -sv || true
-          CCACHE_HITS=$(ccache -s 2>/dev/null | grep -m1 -E '^ *Hits:' | sed -E 's/^ *Hits: *//' || echo "n/a")
-          QML_STATS=$("${RUNNER_TEMP}/qmlcachegen-cache.exe" --qmlcachegen-cache-stats || echo "n/a")
+          CCACHE_HITS=$(ccache -s 2>/dev/null | grep -m1 -E '^ *Hits:' | sed -E 's/^ *Hits: *//' | tr -d '\r' || echo "n/a")
+          QML_STATS=$("${RUNNER_TEMP}/qmlcachegen-cache.exe" --qmlcachegen-cache-stats | tr -d '\r' || echo "n/a")
           echo "$QML_STATS"
 
           {
@@ -619,7 +619,7 @@ jobs:
         run: |
           set -euo pipefail
           IDS=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts?per_page=100" \
-            --jq '.artifacts[] | select(.name | startswith("ccache-shard-")) | .id')
+            --jq '.artifacts[] | select(.name | startswith("ccache-shard-")) | .id' | tr -d '\r')
           for id in $IDS; do
             gh api -X DELETE "repos/${GITHUB_REPOSITORY}/actions/artifacts/${id}" >/dev/null || true
           done
@@ -644,7 +644,7 @@ jobs:
             | map(sort_by(.created_at) | .[:-1])
             | add // []
             | .[].id
-          ')
+          ' | tr -d '\r')
 
           if [ -z "$DELETE_IDS" ]; then
             echo "No superseded caches to delete."
