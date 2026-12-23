@@ -1,0 +1,446 @@
+name: Windows Portable Build
+
+on:
+  schedule:
+    # Daily at 09:37 JST (00:37 UTC), past the 00:00 UTC rush and after EU/US commits settle
+    - cron: "37 0 * * *"
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch, tag, or commit SHA to build"
+        type: string
+        default: "main"
+        required: true
+      repository:
+        description: "MuseScore repository (owner/repo)"
+        type: string
+        default: "bakajikara/MuseScore"
+        required: true
+      base_ref:
+        description: "Fallback cache base branch (blank = auto from Qt version)"
+        type: string
+        default: ""
+        required: false
+      qt_version:
+        description: "Override Qt version (blank = auto from build_windows.yml)"
+        type: string
+        default: ""
+        required: false
+      clean_cache:
+        description: "Skip restoring ccache and qmlcachegen cache"
+        type: boolean
+        default: false
+        required: false
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: ${{ github.event_name == 'schedule' && 'warmup-main' || format('build-{0}-{1}', inputs.repository, inputs.ref) }}
+  cancel-in-progress: ${{ github.event_name != 'schedule' }}
+
+env:
+  QT_BASE_DIR: D:\a\Qt
+  QMLCACHE_DIR: D:\a\.qmlcachegen-cache
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.resolve.outputs.should_build }}
+      is_warmup: ${{ steps.resolve.outputs.is_warmup }}
+      repository: ${{ steps.resolve.outputs.repository }}
+      ref: ${{ steps.resolve.outputs.ref }}
+      commit_sha: ${{ steps.resolve.outputs.commit_sha }}
+      short_sha: ${{ steps.resolve.outputs.short_sha }}
+      branch_slug: ${{ steps.resolve.outputs.branch_slug }}
+      base_ref: ${{ steps.resolve.outputs.base_ref }}
+      qt_version: ${{ steps.resolve.outputs.qt_version }}
+      qt_modules: ${{ steps.resolve.outputs.qt_modules }}
+      qt_modules_hash: ${{ steps.resolve.outputs.qt_modules_hash }}
+    steps:
+      - name: Resolve target ref, Qt version, and warmup necessity
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_REPO: ${{ inputs.repository }}
+          INPUT_REF: ${{ inputs.ref }}
+          INPUT_BASE_REF: ${{ inputs.base_ref }}
+          INPUT_QT_VERSION: ${{ inputs.qt_version }}
+        run: |
+          set -euo pipefail
+
+          if [ "$EVENT_NAME" = "schedule" ]; then
+            IS_WARMUP="true"
+            TARGET_REPO="musescore/MuseScore"
+            TARGET_REF="main"
+          else
+            IS_WARMUP="false"
+            TARGET_REPO="$INPUT_REPO"
+            TARGET_REF="$INPUT_REF"
+          fi
+
+          COMMIT_SHA=$(gh api "repos/${TARGET_REPO}/commits/${TARGET_REF}" --jq '.sha')
+          SHORT_SHA="${COMMIT_SHA:0:12}"
+          BRANCH_SLUG=$(printf '%s' "$TARGET_REF" | tr '/:@ ' '----' | tr -cd 'A-Za-z0-9._-')
+          if [ -z "$BRANCH_SLUG" ]; then
+            BRANCH_SLUG="ref"
+          fi
+
+          # Extract Qt version and modules from the target commit's build_windows.yml.
+          WORKFLOW_TEXT=$(gh api "repos/${TARGET_REPO}/contents/.github/workflows/build_windows.yml?ref=${COMMIT_SHA}" --jq '.content' | base64 -d)
+
+          if [ -n "$INPUT_QT_VERSION" ]; then
+            QT_VERSION="$INPUT_QT_VERSION"
+          else
+            QT_VERSION=$(printf '%s\n' "$WORKFLOW_TEXT" | awk '
+              /install-qt-action/ { in_qt=1; next }
+              in_qt && /version:/ {
+                sub(/.*version:[[:space:]]*/, "")
+                gsub(/["'"'"'[:space:]]/, "")
+                print
+                exit
+              }
+            ')
+          fi
+
+          QT_MODULES=$(printf '%s\n' "$WORKFLOW_TEXT" | awk '
+            /install-qt-action/ { in_qt=1; next }
+            in_qt && /modules:/ {
+              sub(/.*modules:[[:space:]]*/, "")
+              gsub(/["'"'"']/, "")
+              gsub(/^[[:space:]]+|[[:space:]]+$/, "")
+              print
+              exit
+            }
+          ')
+
+          if [ -z "$QT_VERSION" ]; then
+            echo "::error::Failed to detect Qt version from ${TARGET_REPO}@${SHORT_SHA}"
+            exit 1
+          fi
+          if [ -z "$QT_MODULES" ]; then
+            QT_MODULES="qt5compat qtnetworkauth qtshadertools qtwebsockets"
+          fi
+          QT_MODULES_HASH=$(printf '%s' "$QT_MODULES" | sha256sum | cut -c1-12)
+
+          # Match fallback cache branch to Qt minor series when not specified.
+          if [ -n "$INPUT_BASE_REF" ]; then
+            BASE_REF="$INPUT_BASE_REF"
+          elif [[ "$TARGET_REF" == 4.7* ]] || [[ "$QT_VERSION" == 6.10.* ]]; then
+            BASE_REF="4.7"
+          else
+            BASE_REF="main"
+          fi
+
+          SHOULD_BUILD="true"
+          if [ "$IS_WARMUP" = "true" ]; then
+            PREFIX="ccache-win-qt${QT_VERSION}-main-"
+            LATEST_CACHE=$(gh api "repos/${GITHUB_REPOSITORY}/actions/caches?per_page=100" --paginate \
+              | jq -s --arg prefix "$PREFIX" '
+                  map(.actions_caches) | add // []
+                  | map(select(.key | startswith($prefix)))
+                  | sort_by(.created_at) | last // empty
+                ')
+
+            if [ -n "$LATEST_CACHE" ]; then
+              CACHE_KEY=$(printf '%s' "$LATEST_CACHE" | jq -r '.key')
+              CACHE_CREATED=$(printf '%s' "$LATEST_CACHE" | jq -r '.created_at')
+              NOW_EPOCH=$(date -u +%s)
+              CACHE_EPOCH=$(date -u -d "$CACHE_CREATED" +%s)
+              AGE_DAYS=$(( (NOW_EPOCH - CACHE_EPOCH) / 86400 ))
+
+              if [[ "$CACHE_KEY" == "${PREFIX}${SHORT_SHA}-"* ]] && [ "$AGE_DAYS" -lt 5 ]; then
+                echo "Warmup skipped: main is unchanged at ${SHORT_SHA} and cache is ${AGE_DAYS}d old."
+                echo "Warmup skipped: \`${TARGET_REPO}@${SHORT_SHA}\` unchanged (cache age: ${AGE_DAYS}d)." >> "$GITHUB_STEP_SUMMARY"
+                SHOULD_BUILD="false"
+              else
+                echo "Warmup needed: target=${SHORT_SHA}, latest_cache=${CACHE_KEY} (${AGE_DAYS}d old)."
+              fi
+            else
+              echo "Warmup needed: no existing cache for prefix ${PREFIX}."
+            fi
+          fi
+
+          {
+            echo "should_build=${SHOULD_BUILD}"
+            echo "is_warmup=${IS_WARMUP}"
+            echo "repository=${TARGET_REPO}"
+            echo "ref=${TARGET_REF}"
+            echo "commit_sha=${COMMIT_SHA}"
+            echo "short_sha=${SHORT_SHA}"
+            echo "branch_slug=${BRANCH_SLUG}"
+            echo "base_ref=${BASE_REF}"
+            echo "qt_version=${QT_VERSION}"
+            echo "qt_modules=${QT_MODULES}"
+            echo "qt_modules_hash=${QT_MODULES_HASH}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Target: ${TARGET_REPO}@${TARGET_REF} (${SHORT_SHA}), Qt ${QT_VERSION}, base_ref=${BASE_REF}, should_build=${SHOULD_BUILD}"
+
+  build:
+    needs: prepare
+    if: needs.prepare.outputs.should_build == 'true'
+    runs-on: windows-2025
+    steps:
+      - name: Checkout ci repo and build qmlcachegen wrapper
+        uses: actions/checkout@v7
+
+      - name: Build qmlcachegen-cache wrapper
+        shell: bash
+        run: |
+          set -euo pipefail
+          go build -o "${RUNNER_TEMP}/qmlcachegen-cache.exe" ./cmd/qmlcachegen-cache
+          ls -lh "${RUNNER_TEMP}/qmlcachegen-cache.exe"
+
+      - name: Checkout MuseScore
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ needs.prepare.outputs.repository }}
+          ref: ${{ needs.prepare.outputs.commit_sha }}
+          submodules: recursive
+          clean: true
+
+      - name: Configure build metadata
+        shell: bash
+        env:
+          BRANCH_SLUG: ${{ needs.prepare.outputs.branch_slug }}
+          SHORT_SHA: ${{ needs.prepare.outputs.short_sha }}
+        run: |
+          set -euo pipefail
+          bash ./buildscripts/ci/tools/make_build_mode_env.sh -e workflow_dispatch -m devel
+          BUILD_MODE=$(cat ./build.artifacts/env/build_mode.env)
+          bash ./buildscripts/ci/tools/make_build_number.sh
+          BUILD_NUMBER=$(cat ./build.artifacts/env/build_number.env)
+
+          UPLOAD_ARTIFACT_NAME="$(tr '":<>|*?/\\' '_' <<< "MU4_${BUILD_NUMBER}_Win_portable_${BRANCH_SLUG}_${SHORT_SHA}")"
+          {
+            echo "BUILD_MODE=${BUILD_MODE}"
+            echo "BUILD_NUMBER=${BUILD_NUMBER}"
+            echo "UPLOAD_ARTIFACT_NAME=${UPLOAD_ARTIFACT_NAME}"
+          } >> "$GITHUB_ENV"
+
+      - name: Restore Qt cache
+        id: restore-qt
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.QT_BASE_DIR }}
+          key: qt-win-x64-${{ needs.prepare.outputs.qt_version }}-${{ needs.prepare.outputs.qt_modules_hash }}
+
+      - name: Install Qt on cache miss
+        if: steps.restore-qt.outputs.cache-hit != 'true'
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: ${{ needs.prepare.outputs.qt_version }}
+          host: "windows"
+          target: "desktop"
+          arch: "win64_msvc2022_64"
+          modules: ${{ needs.prepare.outputs.qt_modules }}
+          dir: 'D:\a'
+          cache: false
+          aqtsource: "git+https://github.com/miurahr/aqtinstall.git"
+          py7zrversion: "@git+https://github.com/miurahr/py7zr.git"
+
+      - name: Save clean Qt cache on miss
+        if: steps.restore-qt.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.QT_BASE_DIR }}
+          key: qt-win-x64-${{ needs.prepare.outputs.qt_version }}-${{ needs.prepare.outputs.qt_modules_hash }}
+
+      - name: Export Qt environment and install qmlcachegen wrapper
+        shell: bash
+        env:
+          QT_VERSION: ${{ needs.prepare.outputs.qt_version }}
+        run: |
+          set -euo pipefail
+          QT_ROOT_WIN="${QT_BASE_DIR}\\${QT_VERSION}\\msvc2022_64"
+          QT_ROOT_POSIX="$(cygpath -u "$QT_ROOT_WIN")"
+          QT_BIN_POSIX="${QT_ROOT_POSIX}/bin"
+
+          if [ ! -f "${QT_BIN_POSIX}/qmlcachegen.exe" ]; then
+            echo "::error::qmlcachegen.exe not found at ${QT_BIN_POSIX}"
+            exit 1
+          fi
+
+          # Preserve the original binary and install the cache wrapper in place.
+          if [ ! -f "${QT_BIN_POSIX}/qmlcachegen.real.exe" ]; then
+            mv "${QT_BIN_POSIX}/qmlcachegen.exe" "${QT_BIN_POSIX}/qmlcachegen.real.exe"
+          fi
+          cp "${RUNNER_TEMP}/qmlcachegen-cache.exe" "${QT_BIN_POSIX}/qmlcachegen.exe"
+
+          BIN_HASH=$(sha256sum "${QT_BIN_POSIX}/qmlcachegen.real.exe" | awk '{print $1}')
+          STATS_WIN="$(cygpath -w "${RUNNER_TEMP}/qmlcachegen-stats.log")"
+          REAL_WIN="$(cygpath -w "${QT_BIN_POSIX}/qmlcachegen.real.exe")"
+
+          mkdir -p "$(cygpath -u "$QMLCACHE_DIR")"
+
+          {
+            echo "QT_ROOT_DIR=${QT_ROOT_WIN}"
+            echo "QT_PLUGIN_PATH=${QT_ROOT_WIN}\\plugins"
+            echo "QML2_IMPORT_PATH=${QT_ROOT_WIN}\\qml"
+            echo "QMLCACHEGEN_REAL=${REAL_WIN}"
+            echo "QMLCACHEGEN_CACHE_DIR=${QMLCACHE_DIR}"
+            echo "QMLCACHEGEN_STATS_FILE=${STATS_WIN}"
+            echo "QMLCACHEGEN_QT_ROOT=${QT_ROOT_WIN}"
+            echo "QMLCACHEGEN_BASE_DIR=${GITHUB_WORKSPACE}"
+            echo "QMLCACHEGEN_BIN_HASH=${BIN_HASH}"
+          } >> "$GITHUB_ENV"
+
+          echo "${QT_ROOT_WIN}\\bin" >> "$GITHUB_PATH"
+
+      - name: Restore ccache
+        id: restore-ccache
+        if: inputs.clean_cache != true
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ccache-win-qt${{ needs.prepare.outputs.qt_version }}-${{ needs.prepare.outputs.branch_slug }}-${{ needs.prepare.outputs.short_sha }}-
+          restore-keys: |
+            ccache-win-qt${{ needs.prepare.outputs.qt_version }}-${{ needs.prepare.outputs.branch_slug }}-
+            ccache-win-qt${{ needs.prepare.outputs.qt_version }}-${{ needs.prepare.outputs.base_ref }}-
+
+      - name: Restore qmlcachegen cache
+        id: restore-qmlcache
+        if: inputs.clean_cache != true
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.QMLCACHE_DIR }}
+          key: qmlcache-win-qt${{ needs.prepare.outputs.qt_version }}-${{ needs.prepare.outputs.branch_slug }}-${{ needs.prepare.outputs.short_sha }}-
+          restore-keys: |
+            qmlcache-win-qt${{ needs.prepare.outputs.qt_version }}-${{ needs.prepare.outputs.branch_slug }}-
+            qmlcache-win-qt${{ needs.prepare.outputs.qt_version }}-${{ needs.prepare.outputs.base_ref }}-
+
+      - name: Setup ccache
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v ccache >/dev/null 2>&1; then
+            choco install -y ccache
+          fi
+          if [ -f "./muse/buildscripts/ci/tools/setup_ccache_config.sh" ]; then
+            bash ./muse/buildscripts/ci/tools/setup_ccache_config.sh
+          else
+            bash ./buildscripts/ci/tools/setup_ccache_config.sh
+          fi
+
+      - name: Setup Windows build environment
+        shell: cmd
+        run: |
+          buildscripts\ci\windows\setup.bat --portable ON
+
+      - name: Generate _en.ts files
+        shell: bash
+        env:
+          LUPDATE_ARGS: ""
+          POSTPROCESS_ARGS: "--warn-only --generate-placeholder-translations"
+          POSTPROCESS_LAUNCHER: "python3 -X utf8"
+        run: |
+          set -euo pipefail
+          if [ -f "./tools/translations/run_lupdate.sh" ]; then
+            bash ./tools/translations/run_lupdate.sh
+          fi
+
+      - name: Build Portable
+        shell: cmd
+        run: |
+          findstr /C:"--debug_info" buildscripts\ci\windows\build.bat >nul 2>&1
+          if %ERRORLEVEL% == 0 (
+            CALL buildscripts\ci\windows\build.bat --portable ON -n %BUILD_NUMBER% --debug_info OFF || exit /b 1
+          ) else (
+            CALL buildscripts\ci\windows\build.bat --portable ON -n %BUILD_NUMBER% || exit /b 1
+          )
+
+      - name: Show cache stats
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          ccache -sv || true
+          CCACHE_HITS=$(ccache -s 2>/dev/null | grep -m1 -E '^ *Hits:' | sed -E 's/^ *Hits: *//' || echo "n/a")
+          QML_STATS=$("${RUNNER_TEMP}/qmlcachegen-cache.exe" --qmlcachegen-cache-stats || echo "n/a")
+          echo "$QML_STATS"
+
+          {
+            echo "### Build Summary"
+            echo "- Target: \`${{ needs.prepare.outputs.repository }}@${{ needs.prepare.outputs.ref }}\` (\`${{ needs.prepare.outputs.short_sha }}\`)"
+            echo "- Qt: \`${{ needs.prepare.outputs.qt_version }}\` (cache hit: \`${{ steps.restore-qt.outputs.cache-hit || 'false' }}\`)"
+            echo "- ccache: restored \`${{ steps.restore-ccache.outputs.cache-matched-key || 'none' }}\`, hits: \`${CCACHE_HITS}\`"
+            echo "- ${QML_STATS} (restored \`${{ steps.restore-qmlcache.outputs.cache-matched-key || 'none' }}\`)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Generate PortableApps launcher
+        if: needs.prepare.outputs.is_warmup != 'true'
+        shell: cmd
+        run: |
+          CALL C:\portableappslauncher\Launcher\PortableApps.comLauncherGenerator.exe %CD%\build.install || exit /b 1
+          dir /b build.install\*.exe || exit /b 1
+
+      - name: Upload PortableApps artifact
+        if: needs.prepare.outputs.is_warmup != 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.UPLOAD_ARTIFACT_NAME }}
+          path: build.install
+          compression-level: 1
+          retention-days: 7
+
+      - name: Prepare caches for saving
+        id: prepare-save
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          ccache --recompress 10 || true
+          "${RUNNER_TEMP}/qmlcachegen-cache.exe" --qmlcachegen-cache-prune --max-mb 256 || true
+          echo "TS=$(date -u +"%Y%m%d-%H%M%S")" >> "$GITHUB_OUTPUT"
+
+      - name: Save ccache
+        if: always() && steps.prepare-save.outcome == 'success'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ccache-win-qt${{ needs.prepare.outputs.qt_version }}-${{ needs.prepare.outputs.branch_slug }}-${{ needs.prepare.outputs.short_sha }}-${{ steps.prepare-save.outputs.TS }}
+
+      - name: Save qmlcachegen cache
+        if: always() && steps.prepare-save.outcome == 'success'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.QMLCACHE_DIR }}
+          key: qmlcache-win-qt${{ needs.prepare.outputs.qt_version }}-${{ needs.prepare.outputs.branch_slug }}-${{ needs.prepare.outputs.short_sha }}-${{ steps.prepare-save.outputs.TS }}
+
+      - name: Clean up superseded caches
+        if: always()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          CACHES=$(gh api "repos/${GITHUB_REPOSITORY}/actions/caches?per_page=100" --paginate \
+            | jq -s 'map(.actions_caches) | add // []')
+
+          # Keep only the newest entry per (cache_type, qt_version, branch_slug).
+          DELETE_IDS=$(printf '%s' "$CACHES" | jq -r '
+            map(select(.key | test("^(ccache|qmlcache)-win-qt[^-]+-.+-[0-9a-f]{12}-[0-9]{8}-[0-9]{6}$")))
+            | map(. + {
+                group: (.key | sub("-[0-9a-f]{12}-[0-9]{8}-[0-9]{6}$"; ""))
+              })
+            | group_by(.group)
+            | map(sort_by(.created_at) | .[:-1])
+            | add // []
+            | .[].id
+          ')
+
+          if [ -z "$DELETE_IDS" ]; then
+            echo "No superseded caches to delete."
+            exit 0
+          fi
+
+          DELETED=0
+          for id in $DELETE_IDS; do
+            gh api -X DELETE "repos/${GITHUB_REPOSITORY}/actions/caches/${id}" >/dev/null
+            DELETED=$((DELETED + 1))
+          done
+          echo "Deleted ${DELETED} superseded cache entries."
