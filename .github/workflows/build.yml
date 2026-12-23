@@ -368,9 +368,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if ! command -v ccache >/dev/null 2>&1; then
-            choco install -y ccache
-          fi
+          choco install -y ccache
+          echo "C:\\ProgramData\\chocolatey\\bin" >> "$GITHUB_PATH"
+          export PATH="/c/ProgramData/chocolatey/bin:$PATH"
+          which ccache
+          ccache --version | head -n 1
           if [ -f "./muse/buildscripts/ci/tools/setup_ccache_config.sh" ]; then
             bash ./muse/buildscripts/ci/tools/setup_ccache_config.sh
           else
