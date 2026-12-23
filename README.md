@@ -6,10 +6,10 @@
 
 週 2 回（日本時間の月曜・木曜 03:00）および手動実行（`workflow_dispatch`）で以下を行います。
 
-1. `bakajikara/MuseScore` の `main` で `build_windows.yml` が実行中または待機中であれば、進行中ビルドのキャンセルを防ぐためスキップ
-2. `bakajikara/MuseScore` の `main` を上流（`musescore/MuseScore`）と同期（権限が無い／コンフリクト時は警告のみでスキップ）
-3. `refs/heads/main` 上の古い `Windows-X64-ccache-*` キャッシュを削除（最新 1 世代を保持）
-4. `bakajikara/MuseScore` の `build_windows.yml` を `ref=main`, `platforms=windows_x64`, `build_mode=devel`, `publish=off` で起動
+1. 全ブランチの古い `*-ccache-*` キャッシュを削除（ブランチ・種別ごとに最新 1 世代を保持）
+2. `bakajikara/MuseScore` の `main` で `build_windows.yml` が実行中または待機中であれば、進行中ビルドのキャンセルを防ぐためビルド起動をスキップ
+3. `bakajikara/MuseScore` の `main` を上流（`musescore/MuseScore`）と同期（権限が無い／コンフリクト時は警告のみでスキップ）
+4. `bakajikara/MuseScore` の `build_windows.yml` を `ref=main`, `platforms=windows_x64`, `build_mode=devel`, `publish=off` で起動（手動実行時に `trigger_build=false` にすれば掃除のみ実行可能）
 
 このリポジトリ上で動くのは API 呼び出しのみ（月間数分程度）で、実際の Windows ビルドは公開リポジトリである `bakajikara/MuseScore` 側で実行されます。
 

@@ -15,7 +15,11 @@ on:
         type: string
         default: "windows_x64"
       cleanup_old_ccache:
-        description: "Delete superseded Windows-X64 ccache entries on main (keeps latest 1)"
+        description: "Delete superseded ccache entries across all branches (keeps latest 1 per branch and type)"
+        type: boolean
+        default: true
+      trigger_build:
+        description: "Trigger build_windows.yml on main (set false to run cleanup only)"
         type: boolean
         default: true
 
@@ -40,7 +44,35 @@ jobs:
             exit 1
           fi
 
+      - name: Cleanup superseded ccache entries across all branches
+        if: github.event_name == 'schedule' || inputs.cleanup_old_ccache
+        env:
+          GH_TOKEN: ${{ secrets.MUSESCORE_DISPATCH_TOKEN }}
+        run: |
+          # Keep the latest ccache entry per (branch ref, cache type) and delete older generations
+          OLD_ENTRIES=$(gh api --paginate "repos/${TARGET_REPO}/actions/caches?per_page=100" --jq '.actions_caches[]' | jq -rs '
+            map(select(.key | contains("-ccache-")))
+            | group_by([.ref, (.key | split("-ccache-")[0])])
+            | map(sort_by(.created_at) | reverse | .[1:][])
+            | .[]
+            | "\(.id)\t\(.ref)\t\(.key)"
+          ')
+
+          if [ -z "${OLD_ENTRIES}" ]; then
+            echo "No old ccache entries to delete."
+          else
+            while IFS=$'\t' read -r cache_id cache_ref cache_key; do
+              if [ -n "${cache_id}" ]; then
+                echo "Deleting old ccache entry: ${cache_id} (${cache_ref} / ${cache_key})"
+                if ! gh api -X DELETE "repos/${TARGET_REPO}/actions/caches/${cache_id}"; then
+                  echo "::warning::Failed to delete cache ${cache_id}"
+                fi
+              fi
+            done <<< "${OLD_ENTRIES}"
+          fi
+
       - name: Check for active builds on main
+        if: github.event_name == 'schedule' || inputs.trigger_build
         env:
           GH_TOKEN: ${{ secrets.MUSESCORE_DISPATCH_TOKEN }}
         run: |
@@ -54,14 +86,14 @@ jobs:
             --jq '[.[] | select(.status != "completed")] | map(.databaseId | tostring) | join(", ")')
 
           if [ -n "${ACTIVE_RUNS}" ]; then
-            echo "::notice::Skipping warmup because build_windows.yml already has active run(s) on ${TARGET_BRANCH}: ${ACTIVE_RUNS}"
-            echo "SKIP_WARMUP=true" >> "${GITHUB_ENV}"
+            echo "::notice::Skipping build trigger because build_windows.yml already has active run(s) on ${TARGET_BRANCH}: ${ACTIVE_RUNS}"
+            echo "SKIP_BUILD=true" >> "${GITHUB_ENV}"
           else
-            echo "SKIP_WARMUP=false" >> "${GITHUB_ENV}"
+            echo "SKIP_BUILD=false" >> "${GITHUB_ENV}"
           fi
 
       - name: Sync fork main with upstream
-        if: env.SKIP_WARMUP != 'true' && (github.event_name == 'schedule' || inputs.sync_upstream)
+        if: env.SKIP_BUILD != 'true' && (github.event_name == 'schedule' || (inputs.trigger_build && inputs.sync_upstream))
         env:
           GH_TOKEN: ${{ secrets.MUSESCORE_DISPATCH_TOKEN }}
         run: |
@@ -70,31 +102,8 @@ jobs:
             echo "::warning::Skipped upstream sync (missing Contents permission or branch requires manual sync)"
           fi
 
-      - name: Cleanup superseded ccache entries on main
-        if: env.SKIP_WARMUP != 'true' && (github.event_name == 'schedule' || inputs.cleanup_old_ccache)
-        env:
-          GH_TOKEN: ${{ secrets.MUSESCORE_DISPATCH_TOKEN }}
-        run: |
-          # Keep the latest Windows-X64 ccache entry on main and remove older generations
-          OLD_IDS=$(gh api \
-            "repos/${TARGET_REPO}/actions/caches?ref=refs/heads/${TARGET_BRANCH}&per_page=100" \
-            --jq '.actions_caches | map(select(.key | startswith("Windows-X64-ccache-"))) | sort_by(.created_at) | reverse | .[1:][].id')
-
-          if [ -z "${OLD_IDS}" ]; then
-            echo "No old ccache entries to delete."
-          else
-            while IFS= read -r cache_id; do
-              if [ -n "${cache_id}" ]; then
-                echo "Deleting old ccache entry: ${cache_id}"
-                if ! gh api -X DELETE "repos/${TARGET_REPO}/actions/caches/${cache_id}"; then
-                  echo "::warning::Failed to delete cache ${cache_id}"
-                fi
-              fi
-            done <<< "${OLD_IDS}"
-          fi
-
       - name: Trigger Build Windows on main
-        if: env.SKIP_WARMUP != 'true'
+        if: env.SKIP_BUILD != 'true' && (github.event_name == 'schedule' || inputs.trigger_build)
         env:
           GH_TOKEN: ${{ secrets.MUSESCORE_DISPATCH_TOKEN }}
           PLATFORMS: ${{ inputs.platforms || 'windows_x64' }}
