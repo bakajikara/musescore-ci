@@ -19,12 +19,12 @@ on:
       shards:
         description: "Parallel Windows workers for C++ compilation"
         type: choice
-        default: "8"
+        default: "6"
         options:
-          - "8"
-          - "6"
-          - "4"
           - "1"
+          - "4"
+          - "6"
+          - "8"
         required: false
       base_ref:
         description: "Fallback cache base branch (blank = auto from Qt version)"
@@ -99,7 +99,7 @@ jobs:
               TARGET_REPO="${GITHUB_REPOSITORY_OWNER}/MuseScore"
             fi
             TARGET_REF="$INPUT_REF"
-            SHARDS="${INPUT_SHARDS:-8}"
+            SHARDS="${INPUT_SHARDS:-6}"
           fi
 
           # Share one build number across all shards so generated app_config.h matches.
