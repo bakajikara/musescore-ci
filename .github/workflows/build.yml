@@ -12,10 +12,10 @@ on:
         default: "main"
         required: true
       repository:
-        description: "MuseScore repository (owner/repo)"
+        description: "MuseScore repository (owner/repo; blank = <owner>/MuseScore)"
         type: string
-        default: "bakajikara/MuseScore"
-        required: true
+        default: ""
+        required: false
       base_ref:
         description: "Fallback cache base branch (blank = auto from Qt version)"
         type: string
@@ -37,7 +37,7 @@ permissions:
   actions: write
 
 concurrency:
-  group: ${{ github.event_name == 'schedule' && 'warmup-main' || format('build-{0}-{1}', inputs.repository, inputs.ref) }}
+  group: ${{ github.event_name == 'schedule' && 'warmup-main' || format('build-{0}-{1}', inputs.repository || format('{0}/MuseScore', github.repository_owner), inputs.ref) }}
   cancel-in-progress: ${{ github.event_name != 'schedule' }}
 
 env:
@@ -78,7 +78,11 @@ jobs:
             TARGET_REF="main"
           else
             IS_WARMUP="false"
-            TARGET_REPO="$INPUT_REPO"
+            if [ -n "$INPUT_REPO" ]; then
+              TARGET_REPO="$INPUT_REPO"
+            else
+              TARGET_REPO="${GITHUB_REPOSITORY_OWNER}/MuseScore"
+            fi
             TARGET_REF="$INPUT_REF"
           fi
 

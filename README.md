@@ -14,12 +14,12 @@ Windows x64 Portable (`devel`) build workflow for MuseScore, separated from the 
 Run **Windows Portable Build** from the Actions tab (or with `gh`):
 
 ```bash
-gh workflow run build.yml -R bakajikara/musescore-ci -f ref=my-branch
+gh workflow run build.yml -f ref=my-branch
 ```
 
 Inputs:
 - `ref`: Branch, tag, or commit SHA to build (default: `main`).
-- `repository`: Target `owner/repo` (default: `bakajikara/MuseScore`).
+- `repository`: Target `owner/repo` (default: `<owner>/MuseScore`).
 - `base_ref`: Fallback cache branch; auto-detected from Qt version when left empty (`6.10.*` -> `4.7`, otherwise `main`).
 - `qt_version`: Optional Qt version override; normally read from the target commit's `.github/workflows/build_windows.yml`.
 - `clean_cache`: Skip restoring `ccache` and `qmlcachegen` caches.
