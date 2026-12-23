@@ -6,7 +6,7 @@
 
 週 2 回（日本時間の月曜・木曜 03:00）および手動実行（`workflow_dispatch`）で以下を行います。
 
-1. 全ブランチの古い `*-ccache-*` キャッシュを削除（ブランチ・種別ごとに最新 1 世代を保持）
+1. 全ブランチの古い `*-ccache-*` キャッシュ（ブランチ・種別ごとに最新 1 世代を保持）と、`main` と同一キーで他ブランチに重複している `install-qt-action-*` キャッシュを削除（`4.7` など別バージョンの Qt キャッシュは保持）
 2. `bakajikara/MuseScore` の `main` で `build_windows.yml` が実行中または待機中であれば、進行中ビルドのキャンセルを防ぐためビルド起動をスキップ
 3. `bakajikara/MuseScore` の `main` を上流（`musescore/MuseScore`）と同期（権限が無い／コンフリクト時は警告のみでスキップ）
 4. `bakajikara/MuseScore` の `build_windows.yml` を `ref=main`, `platforms=windows_x64`, `build_mode=devel`, `publish=off` で起動（手動実行時に `trigger_build=false` にすれば掃除のみ実行可能）

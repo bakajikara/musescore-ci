@@ -44,26 +44,32 @@ jobs:
             exit 1
           fi
 
-      - name: Cleanup superseded ccache entries across all branches
+      - name: Cleanup superseded ccache and duplicate Qt caches
         if: github.event_name == 'schedule' || inputs.cleanup_old_ccache
         env:
           GH_TOKEN: ${{ secrets.MUSESCORE_DISPATCH_TOKEN }}
         run: |
-          # Keep the latest ccache entry per (branch ref, cache type) and delete older generations
-          OLD_ENTRIES=$(gh api --paginate "repos/${TARGET_REPO}/actions/caches?per_page=100" --jq '.actions_caches[]' | jq -rs '
-            map(select(.key | contains("-ccache-")))
-            | group_by([.ref, (.key | split("-ccache-")[0])])
-            | map(sort_by(.created_at) | reverse | .[1:][])
+          # Keep the latest ccache per (branch, type) and delete non-main Qt caches duplicating main
+          OLD_ENTRIES=$(gh api --paginate "repos/${TARGET_REPO}/actions/caches?per_page=100" --jq '.actions_caches[]' | jq -rs --arg main_ref "refs/heads/${TARGET_BRANCH}" '
+            (
+              map(select(.key | contains("-ccache-")))
+              | group_by([.ref, (.key | split("-ccache-")[0])])
+              | map(sort_by(.created_at) | reverse | .[1:][])
+            )
+            + (
+              (map(select(.ref == $main_ref and (.key | startswith("install-qt-action-"))) | .key) | unique) as $main_qt_keys
+              | map(select(.ref != $main_ref and (.key | startswith("install-qt-action-")) and (.key as $k | $main_qt_keys | index($k) != null)))
+            )
             | .[]
             | "\(.id)\t\(.ref)\t\(.key)"
           ')
 
           if [ -z "${OLD_ENTRIES}" ]; then
-            echo "No old ccache entries to delete."
+            echo "No old caches to delete."
           else
             while IFS=$'\t' read -r cache_id cache_ref cache_key; do
               if [ -n "${cache_id}" ]; then
-                echo "Deleting old ccache entry: ${cache_id} (${cache_ref} / ${cache_key})"
+                echo "Deleting cache entry: ${cache_id} (${cache_ref} / ${cache_key})"
                 if ! gh api -X DELETE "repos/${TARGET_REPO}/actions/caches/${cache_id}"; then
                   echo "::warning::Failed to delete cache ${cache_id}"
                 fi
