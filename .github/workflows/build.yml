@@ -16,6 +16,16 @@ on:
         type: string
         default: ""
         required: false
+      shards:
+        description: "Parallel Windows workers for C++ compilation"
+        type: choice
+        default: "8"
+        options:
+          - "8"
+          - "6"
+          - "4"
+          - "1"
+        required: false
       base_ref:
         description: "Fallback cache base branch (blank = auto from Qt version)"
         type: string
@@ -56,6 +66,9 @@ jobs:
       short_sha: ${{ steps.resolve.outputs.short_sha }}
       branch_slug: ${{ steps.resolve.outputs.branch_slug }}
       base_ref: ${{ steps.resolve.outputs.base_ref }}
+      build_number: ${{ steps.resolve.outputs.build_number }}
+      shards: ${{ steps.resolve.outputs.shards }}
+      shard_indices: ${{ steps.resolve.outputs.shard_indices }}
       qt_version: ${{ steps.resolve.outputs.qt_version }}
       qt_modules: ${{ steps.resolve.outputs.qt_modules }}
       qt_modules_hash: ${{ steps.resolve.outputs.qt_modules_hash }}
@@ -67,6 +80,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           INPUT_REPO: ${{ inputs.repository }}
           INPUT_REF: ${{ inputs.ref }}
+          INPUT_SHARDS: ${{ inputs.shards }}
           INPUT_BASE_REF: ${{ inputs.base_ref }}
           INPUT_QT_VERSION: ${{ inputs.qt_version }}
         run: |
@@ -76,6 +90,7 @@ jobs:
             IS_WARMUP="true"
             TARGET_REPO="musescore/MuseScore"
             TARGET_REF="main"
+            SHARDS="1"
           else
             IS_WARMUP="false"
             if [ -n "$INPUT_REPO" ]; then
@@ -84,7 +99,14 @@ jobs:
               TARGET_REPO="${GITHUB_REPOSITORY_OWNER}/MuseScore"
             fi
             TARGET_REF="$INPUT_REF"
+            SHARDS="${INPUT_SHARDS:-8}"
           fi
+
+          # Share one build number across all shards so generated app_config.h matches.
+          RAW_BUILD_NUM="$(date -u +%y%m%d%H%M)"
+          BUILD_NUMBER="${RAW_BUILD_NUM:0:9}"
+
+          SHARD_INDICES=$(jq -cn --argjson n "$SHARDS" '[range(0; $n)]')
 
           COMMIT_SHA=$(gh api "repos/${TARGET_REPO}/commits/${TARGET_REF}" --jq '.sha')
           SHORT_SHA="${COMMIT_SHA:0:12}"
@@ -177,27 +199,45 @@ jobs:
             echo "short_sha=${SHORT_SHA}"
             echo "branch_slug=${BRANCH_SLUG}"
             echo "base_ref=${BASE_REF}"
+            echo "build_number=${BUILD_NUMBER}"
+            echo "shards=${SHARDS}"
+            echo "shard_indices=${SHARD_INDICES}"
             echo "qt_version=${QT_VERSION}"
             echo "qt_modules=${QT_MODULES}"
             echo "qt_modules_hash=${QT_MODULES_HASH}"
           } >> "$GITHUB_OUTPUT"
 
-          echo "Target: ${TARGET_REPO}@${TARGET_REF} (${SHORT_SHA}), Qt ${QT_VERSION}, base_ref=${BASE_REF}, should_build=${SHOULD_BUILD}"
+          echo "Target: ${TARGET_REPO}@${TARGET_REF} (${SHORT_SHA}), Qt ${QT_VERSION}, shards=${SHARDS}, base_ref=${BASE_REF}, should_build=${SHOULD_BUILD}"
 
   build:
+    name: ${{ fromJson(needs.prepare.outputs.shards) > 1 && format('build (shard {0}/{1})', matrix.shard, needs.prepare.outputs.shards) || 'build' }}
     needs: prepare
     if: needs.prepare.outputs.should_build == 'true'
     runs-on: windows-2025
+    strategy:
+      fail-fast: true
+      matrix:
+        shard: ${{ fromJson(needs.prepare.outputs.shard_indices) }}
     steps:
-      - name: Checkout ci repo and build qmlcachegen wrapper
+      - name: Checkout ci repo
         uses: actions/checkout@v7
 
-      - name: Build qmlcachegen-cache wrapper
+      - name: Build Go wrappers
         shell: bash
+        env:
+          SHARD_INDEX: ${{ matrix.shard }}
+          SHARDS: ${{ needs.prepare.outputs.shards }}
         run: |
           set -euo pipefail
-          go build -o "${RUNNER_TEMP}/qmlcachegen-cache.exe" ./cmd/qmlcachegen-cache
-          ls -lh "${RUNNER_TEMP}/qmlcachegen-cache.exe"
+          if [ "$SHARD_INDEX" -eq 0 ]; then
+            go build -o "${RUNNER_TEMP}/qmlcachegen-cache.exe" ./cmd/qmlcachegen-cache
+            ls -lh "${RUNNER_TEMP}/qmlcachegen-cache.exe"
+          fi
+          if [ "$SHARDS" -gt 1 ]; then
+            mkdir -p "${RUNNER_TEMP}/ninja-shim"
+            go build -o "${RUNNER_TEMP}/ninja-shim/ninja.exe" ./cmd/ninja-shard
+            ls -lh "${RUNNER_TEMP}/ninja-shim/ninja.exe"
+          fi
 
       - name: Checkout MuseScore
         uses: actions/checkout@v7
@@ -210,14 +250,14 @@ jobs:
       - name: Configure build metadata
         shell: bash
         env:
+          BUILD_NUMBER: ${{ needs.prepare.outputs.build_number }}
           BRANCH_SLUG: ${{ needs.prepare.outputs.branch_slug }}
           SHORT_SHA: ${{ needs.prepare.outputs.short_sha }}
         run: |
           set -euo pipefail
           bash ./buildscripts/ci/tools/make_build_mode_env.sh -e workflow_dispatch -m devel
           BUILD_MODE=$(cat ./build.artifacts/env/build_mode.env)
-          bash ./buildscripts/ci/tools/make_build_number.sh
-          BUILD_NUMBER=$(cat ./build.artifacts/env/build_number.env)
+          bash ./buildscripts/ci/tools/make_build_number.sh "$BUILD_NUMBER"
 
           UPLOAD_ARTIFACT_NAME="$(tr '":<>|*?/\\' '_' <<< "MU4_${BUILD_NUMBER}_Win_portable_${BRANCH_SLUG}_${SHORT_SHA}")"
           {
@@ -248,7 +288,7 @@ jobs:
           py7zrversion: "@git+https://github.com/miurahr/py7zr.git"
 
       - name: Save clean Qt cache on miss
-        if: steps.restore-qt.outputs.cache-hit != 'true'
+        if: steps.restore-qt.outputs.cache-hit != 'true' && matrix.shard == 0
         uses: actions/cache/save@v6
         with:
           path: ${{ env.QT_BASE_DIR }}
@@ -258,11 +298,23 @@ jobs:
         shell: bash
         env:
           QT_VERSION: ${{ needs.prepare.outputs.qt_version }}
+          SHARD_INDEX: ${{ matrix.shard }}
         run: |
           set -euo pipefail
           QT_ROOT_WIN="${QT_BASE_DIR}\\${QT_VERSION}\\msvc2022_64"
           QT_ROOT_POSIX="$(cygpath -u "$QT_ROOT_WIN")"
           QT_BIN_POSIX="${QT_ROOT_POSIX}/bin"
+
+          {
+            echo "QT_ROOT_DIR=${QT_ROOT_WIN}"
+            echo "QT_PLUGIN_PATH=${QT_ROOT_WIN}\\plugins"
+            echo "QML2_IMPORT_PATH=${QT_ROOT_WIN}\\qml"
+          } >> "$GITHUB_ENV"
+          echo "${QT_ROOT_WIN}\\bin" >> "$GITHUB_PATH"
+
+          if [ "$SHARD_INDEX" -ne 0 ]; then
+            exit 0
+          fi
 
           if [ ! -f "${QT_BIN_POSIX}/qmlcachegen.exe" ]; then
             echo "::error::qmlcachegen.exe not found at ${QT_BIN_POSIX}"
@@ -282,9 +334,6 @@ jobs:
           mkdir -p "$(cygpath -u "$QMLCACHE_DIR")"
 
           {
-            echo "QT_ROOT_DIR=${QT_ROOT_WIN}"
-            echo "QT_PLUGIN_PATH=${QT_ROOT_WIN}\\plugins"
-            echo "QML2_IMPORT_PATH=${QT_ROOT_WIN}\\qml"
             echo "QMLCACHEGEN_REAL=${REAL_WIN}"
             echo "QMLCACHEGEN_CACHE_DIR=${QMLCACHE_DIR}"
             echo "QMLCACHEGEN_STATS_FILE=${STATS_WIN}"
@@ -292,8 +341,6 @@ jobs:
             echo "QMLCACHEGEN_BASE_DIR=${GITHUB_WORKSPACE}"
             echo "QMLCACHEGEN_BIN_HASH=${BIN_HASH}"
           } >> "$GITHUB_ENV"
-
-          echo "${QT_ROOT_WIN}\\bin" >> "$GITHUB_PATH"
 
       - name: Restore ccache
         id: restore-ccache
@@ -308,7 +355,7 @@ jobs:
 
       - name: Restore qmlcachegen cache
         id: restore-qmlcache
-        if: inputs.clean_cache != true
+        if: matrix.shard == 0 && inputs.clean_cache != true
         uses: actions/cache/restore@v6
         with:
           path: ${{ env.QMLCACHE_DIR }}
@@ -332,8 +379,14 @@ jobs:
 
       - name: Setup Windows build environment
         shell: cmd
+        env:
+          SHARD_INDEX: ${{ matrix.shard }}
         run: |
-          buildscripts\ci\windows\setup.bat --portable ON
+          if "%SHARD_INDEX%" == "0" (
+            CALL buildscripts\ci\windows\setup.bat --portable ON || exit /b 1
+          ) else (
+            CALL buildscripts\ci\windows\setup.bat || exit /b 1
+          )
 
       - name: Generate _en.ts files
         shell: bash
@@ -347,7 +400,147 @@ jobs:
             bash ./tools/translations/run_lupdate.sh
           fi
 
+      - name: Prepare shard ninja hook and ccache marker
+        if: fromJson(needs.prepare.outputs.shards) > 1
+        shell: bash
+        run: |
+          set -euo pipefail
+          touch "${RUNNER_TEMP}/ccache-marker"
+          SHIM_POSIX="$(cygpath -u "${RUNNER_TEMP}/ninja-shim")"
+          cat > "${RUNNER_TEMP}/shard-env.sh" <<EOF
+          if [ -z "\${NINJA_REAL:-}" ]; then
+            REAL_POSIX="\$(command -v ninja)"
+            export NINJA_REAL="\$(cygpath -w "\$REAL_POSIX")"
+            export PATH="${SHIM_POSIX}:\$PATH"
+          fi
+          EOF
+          echo "SHARD_BASH_ENV=$(cygpath -u "${RUNNER_TEMP}/shard-env.sh")" >> "$GITHUB_ENV"
+
+      - name: Compile C/C++ shard
+        if: fromJson(needs.prepare.outputs.shards) > 1
+        shell: cmd
+        env:
+          BASH_ENV: ${{ env.SHARD_BASH_ENV }}
+          NINJA_SHARD_INDEX: ${{ matrix.shard }}
+          NINJA_SHARD_COUNT: ${{ needs.prepare.outputs.shards }}
+        run: |
+          findstr /C:"--debug_info" buildscripts\ci\windows\build.bat >nul 2>&1
+          if %ERRORLEVEL% == 0 (
+            CALL buildscripts\ci\windows\build.bat --portable ON -n %BUILD_NUMBER% --debug_info OFF || exit /b 1
+          ) else (
+            CALL buildscripts\ci\windows\build.bat --portable ON -n %BUILD_NUMBER% || exit /b 1
+          )
+
+      - name: Pack new ccache entries (helper shards)
+        id: pack-delta
+        if: matrix.shard != 0
+        shell: bash
+        env:
+          SHARD_INDEX: ${{ matrix.shard }}
+        run: |
+          set -euo pipefail
+          ccache -sv || true
+          CCACHE_POSIX="$(cygpath -u "${GITHUB_WORKSPACE}/.ccache")"
+          LIST_FILE="${RUNNER_TEMP}/delta-files.txt"
+          TAR_FILE="${RUNNER_TEMP}/ccache-shard-${SHARD_INDEX}.tar"
+
+          # Collect only immutable content-addressed ccache objects created in this shard.
+          (
+            cd "$CCACHE_POSIX"
+            find . -mindepth 3 -type f -newer "${RUNNER_TEMP}/ccache-marker" ! -name "*.tmp*" ! -name "stats" | sort > "$LIST_FILE"
+          )
+
+          FILE_COUNT=$(wc -l < "$LIST_FILE" | tr -d ' ')
+          echo "Shard ${SHARD_INDEX}: ${FILE_COUNT} new ccache files"
+          if [ "$FILE_COUNT" -gt 0 ]; then
+            tar -cf "$TAR_FILE" -C "$CCACHE_POSIX" -T "$LIST_FILE"
+            ls -lh "$TAR_FILE"
+            echo "has_delta=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_delta=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload ccache shard delta (helper shards)
+        if: matrix.shard != 0 && steps.pack-delta.outputs.has_delta == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ccache-shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}/ccache-shard-${{ matrix.shard }}.tar
+          compression-level: 0
+          retention-days: 1
+
+      - name: Wait for helper shards and merge ccache deltas
+        if: matrix.shard == 0 && fromJson(needs.prepare.outputs.shards) > 1
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHARDS: ${{ needs.prepare.outputs.shards }}
+        run: |
+          set -euo pipefail
+          EXPECTED=$((SHARDS - 1))
+          echo "Waiting for ${EXPECTED} helper shards to complete..."
+
+          while true; do
+            JOBS_JSON=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs?per_page=100" --paginate \
+              | jq -s 'map(.jobs) | add // []')
+
+            FAILED=$(printf '%s' "$JOBS_JSON" | jq -r '
+              map(select(.name | test("^build \\(shard [1-9][0-9]*/")))
+              | map(select(.status == "completed" and .conclusion != "success"))
+              | length
+            ')
+            if [ "$FAILED" -gt 0 ]; then
+              echo "::error::One or more helper shards failed."
+              exit 1
+            fi
+
+            DONE=$(printf '%s' "$JOBS_JSON" | jq -r '
+              map(select(.name | test("^build \\(shard [1-9][0-9]*/")))
+              | map(select(.status == "completed" and .conclusion == "success"))
+              | length
+            ')
+            echo "Helper shards completed: ${DONE} / ${EXPECTED}"
+            if [ "$DONE" -ge "$EXPECTED" ]; then
+              break
+            fi
+            sleep 10
+          done
+
+          SHARD_DIR="$(cygpath -u "${RUNNER_TEMP}/ccache-shards")"
+          CCACHE_POSIX="$(cygpath -u "${GITHUB_WORKSPACE}/.ccache")"
+          mkdir -p "$SHARD_DIR"
+
+          ARTIFACT_NAMES=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts?per_page=100" \
+            --jq '.artifacts[] | select(.name | startswith("ccache-shard-")) | .name')
+
+          MERGED=0
+          for name in $ARTIFACT_NAMES; do
+            DEST="${SHARD_DIR}/${name}"
+            mkdir -p "$DEST"
+            for attempt in 1 2 3; do
+              if gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" --name "$name" --dir "$DEST"; then
+                break
+              fi
+              if [ "$attempt" -eq 3 ]; then
+                echo "::error::Failed to download artifact ${name}"
+                exit 1
+              fi
+              sleep 5
+            done
+
+            shopt -s nullglob
+            for archive in "$DEST"/ccache-shard-*.tar; do
+              tar -xf "$archive" -C "$CCACHE_POSIX"
+              MERGED=$((MERGED + 1))
+            done
+          done
+
+          echo "Merged ${MERGED} ccache shard archives into ${CCACHE_POSIX}"
+          ccache --cleanup
+          rm -f build.release/shard.ninja
+
       - name: Build Portable
+        if: matrix.shard == 0
         shell: cmd
         run: |
           findstr /C:"--debug_info" buildscripts\ci\windows\build.bat >nul 2>&1
@@ -358,7 +551,7 @@ jobs:
           )
 
       - name: Show cache stats
-        if: always()
+        if: always() && matrix.shard == 0
         shell: bash
         run: |
           set -euo pipefail
@@ -370,20 +563,21 @@ jobs:
           {
             echo "### Build Summary"
             echo "- Target: \`${{ needs.prepare.outputs.repository }}@${{ needs.prepare.outputs.ref }}\` (\`${{ needs.prepare.outputs.short_sha }}\`)"
+            echo "- Shards: \`${{ needs.prepare.outputs.shards }}\`"
             echo "- Qt: \`${{ needs.prepare.outputs.qt_version }}\` (cache hit: \`${{ steps.restore-qt.outputs.cache-hit || 'false' }}\`)"
             echo "- ccache: restored \`${{ steps.restore-ccache.outputs.cache-matched-key || 'none' }}\`, hits: \`${CCACHE_HITS}\`"
             echo "- ${QML_STATS} (restored \`${{ steps.restore-qmlcache.outputs.cache-matched-key || 'none' }}\`)"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Generate PortableApps launcher
-        if: needs.prepare.outputs.is_warmup != 'true'
+        if: matrix.shard == 0 && needs.prepare.outputs.is_warmup != 'true'
         shell: cmd
         run: |
           CALL C:\portableappslauncher\Launcher\PortableApps.comLauncherGenerator.exe %CD%\build.install || exit /b 1
           dir /b build.install\*.exe || exit /b 1
 
       - name: Upload PortableApps artifact
-        if: needs.prepare.outputs.is_warmup != 'true'
+        if: matrix.shard == 0 && needs.prepare.outputs.is_warmup != 'true'
         uses: actions/upload-artifact@v7
         with:
           name: ${{ env.UPLOAD_ARTIFACT_NAME }}
@@ -393,7 +587,7 @@ jobs:
 
       - name: Prepare caches for saving
         id: prepare-save
-        if: always()
+        if: always() && matrix.shard == 0
         shell: bash
         run: |
           set -euo pipefail
@@ -402,21 +596,34 @@ jobs:
           echo "TS=$(date -u +"%Y%m%d-%H%M%S")" >> "$GITHUB_OUTPUT"
 
       - name: Save ccache
-        if: always() && steps.prepare-save.outcome == 'success'
+        if: always() && matrix.shard == 0 && steps.prepare-save.outcome == 'success'
         uses: actions/cache/save@v6
         with:
           path: ${{ github.workspace }}/.ccache
           key: ccache-win-qt${{ needs.prepare.outputs.qt_version }}-${{ needs.prepare.outputs.branch_slug }}-${{ needs.prepare.outputs.short_sha }}-${{ steps.prepare-save.outputs.TS }}
 
       - name: Save qmlcachegen cache
-        if: always() && steps.prepare-save.outcome == 'success'
+        if: always() && matrix.shard == 0 && steps.prepare-save.outcome == 'success'
         uses: actions/cache/save@v6
         with:
           path: ${{ env.QMLCACHE_DIR }}
           key: qmlcache-win-qt${{ needs.prepare.outputs.qt_version }}-${{ needs.prepare.outputs.branch_slug }}-${{ needs.prepare.outputs.short_sha }}-${{ steps.prepare-save.outputs.TS }}
 
+      - name: Delete temporary shard artifacts
+        if: always() && matrix.shard == 0 && fromJson(needs.prepare.outputs.shards) > 1
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          IDS=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts?per_page=100" \
+            --jq '.artifacts[] | select(.name | startswith("ccache-shard-")) | .id')
+          for id in $IDS; do
+            gh api -X DELETE "repos/${GITHUB_REPOSITORY}/actions/artifacts/${id}" >/dev/null || true
+          done
+
       - name: Clean up superseded caches
-        if: always()
+        if: always() && matrix.shard == 0
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
