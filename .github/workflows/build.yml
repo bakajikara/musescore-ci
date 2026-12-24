@@ -1,5 +1,5 @@
 name: Windows Portable Build
-run-name: "${{ github.event_name == 'schedule' && 'Warmup: musescore/MuseScore@main' || format('{0}@{1} ({2}n/K{3}{4})', inputs.repository || format('{0}/MuseScore', github.repository_owner), inputs.ref, inputs.nodes || '20', inputs.coordinators || '3', (inputs.clean_cache || inputs.skip_fbuild_cache) && ', cold' || '') }}"
+run-name: "${{ github.event_name == 'schedule' && 'Warmup: musescore/MuseScore@main' || format('{0}@{1} ({2}n/K{3}{4})', inputs.repository || format('{0}/MuseScore', github.repository_owner), inputs.ref, inputs.nodes || '20', inputs.coordinators || '4', (inputs.clean_cache || inputs.skip_fbuild_cache) && ', cold' || '') }}"
 
 on:
   schedule:
@@ -35,12 +35,13 @@ on:
       coordinators:
         description: "Number of sharded FASTBuild coordinators (K)"
         type: choice
-        default: "3"
+        default: "4"
         options:
-          - "3"
-          - "2"
           - "4"
+          - "3"
+          - "6"
           - "5"
+          - "2"
           - "1"
         required: false
       base_ref:
@@ -124,7 +125,7 @@ jobs:
             TARGET_REPO="musescore/MuseScore"
             TARGET_REF="main"
             REQUESTED_NODES="20"
-            REQUESTED_COORDS="3"
+            REQUESTED_COORDS="4"
           else
             IS_WARMUP="false"
             if [ -n "$INPUT_REPO" ]; then
@@ -134,7 +135,7 @@ jobs:
             fi
             TARGET_REF="$INPUT_REF"
             REQUESTED_NODES="${INPUT_NODES:-20}"
-            REQUESTED_COORDS="${INPUT_COORDINATORS:-3}"
+            REQUESTED_COORDS="${INPUT_COORDINATORS:-4}"
           fi
 
           RAW_BUILD_NUM="$(date -u +%y%m%d%H%M)"
