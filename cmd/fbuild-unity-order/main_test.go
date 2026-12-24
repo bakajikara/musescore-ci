@@ -1036,5 +1036,104 @@ func TestRewriteBFFIsolatesVolatileMacroFilesFromUnity(t *testing.T) {
   }
 }
 
+func TestRewriteBFFEmitsPhase3LinkOnlyBFF(t *testing.T) {
+  tmpDir := t.TempDir()
+
+  input := strings.Join([]string{
+    "Settings",
+    "{",
+    "  .Environment = { 'PATH=C:/Windows' }",
+    "}",
+    "  Exec( 'autogen_always' )",
+    "  {",
+    "    .ExecExecutable = 'cmake.exe'",
+    "    .ExecAlways = true",
+    "  }",
+    "  ObjectList( 'libA_objs' )",
+    "  {",
+    "    .PreBuildDependencies = { 'autogen_always' }",
+    "    .CompilerOutputPath = 'D:/b/a'",
+    "    .CompilerInputFiles = { 'D:/s/a1.cpp', 'D:/s/a2.cpp' }",
+    "  }",
+    "  Library( 'libA' )",
+    "  {",
+    "    .LibrarianAdditionalInputs = { 'libA_objs' }",
+    "    .LibrarianOutput = 'D:/b/a/libA.lib'",
+    "  }",
+    "  ObjectList( 'libB_objs' )",
+    "  {",
+    "    .CompilerOutputPath = 'D:/b/b'",
+    "    .CompilerInputFiles = { 'D:/s/b1.cpp', 'D:/s/b2.cpp' }",
+    "  }",
+    "  Library( 'libB' )",
+    "  {",
+    "    .LibrarianAdditionalInputs = { 'libB_objs' }",
+    "    .LibrarianOutput = 'D:/b/b/libB.lib'",
+    "  }",
+    "  ObjectList( 'app_objs' )",
+    "  {",
+    "    .PreBuildDependencies = { 'autogen_always' }",
+    "    .CompilerOutputPath = 'D:/b/app'",
+    "    .CompilerInputFilesRoot = 'D:/s/app'",
+    "    .CompilerOutputKeepBaseExtension = true",
+    "    .CompilerInputFiles = { 'D:/s/app/main.cpp', 'D:/s/app/sub/gui.cpp' }",
+    "  }",
+    "  Alias( 'MuseScoreStudio-deps' )",
+    "  {",
+    "    .Targets = { 'autogen_always', 'libA', 'libB' }",
+    "  }",
+    "  Executable()",
+    "  {",
+    "    .PreBuildDependencies = { 'MuseScoreStudio-deps' }",
+    "    .Linker = 'C:/Program Files/LLVM/bin/lld-link.exe'",
+    "    .LinkerOutput = 'D:/b/MuseScore4.exe'",
+    "    .Libraries = { 'app_objs' }",
+    "    .Libraries2 = { 'libA', 'libB' }",
+    "  }",
+    "  Alias( 'MuseScoreStudio' )",
+    "  {",
+    "    .Targets = { 'D:/b/MuseScore4.exe' }",
+    "  }",
+    "  Alias( 'all' )",
+    "  {",
+    "    .Targets = { 'libA', 'libB', 'MuseScoreStudio' }",
+    "  }",
+    "",
+  }, "\n")
+
+  res, err := rewriteBFFWithOptions(input, tmpDir, rewriteOptions{
+    decoupleCompileLibs: true,
+    shardCount:          2,
+    shardIndex:          1,
+    shardWeights:        []float64{10.0, 10.0},
+    emitPhase3BFF:       true,
+  })
+  if err != nil {
+    t.Fatalf("rewriteBFFWithOptions failed: %v", err)
+  }
+  if res.phase3Targets != 1 {
+    t.Fatalf("expected 1 phase3 link target, got %d", res.phase3Targets)
+  }
+  p3 := res.phase3BFFContent
+  for _, forbidden := range []string{"Exec(", "ObjectList(", "Library(", "PreBuildDependencies"} {
+    if strings.Contains(p3, forbidden) {
+      t.Fatalf("phase3 link BFF must not contain %q:\n%s", forbidden, p3)
+    }
+  }
+  for _, want := range []string{
+    "Settings",
+    "D:/b/app/main.cpp.obj",
+    "D:/b/app/sub/gui.cpp.obj",
+    "D:/b/a/libA.lib",
+    "D:/b/b/libB.lib",
+    "Alias( 'phase3_link' )",
+    "'D:/b/MuseScore4.exe'",
+  } {
+    if !strings.Contains(p3, want) {
+      t.Fatalf("phase3 link BFF missing %q:\n%s", want, p3)
+    }
+  }
+}
+
 
 

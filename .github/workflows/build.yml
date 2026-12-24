@@ -38,8 +38,9 @@ on:
         default: "4"
         options:
           - "4"
-          - "3"
           - "6"
+          - "8"
+          - "3"
           - "5"
           - "2"
           - "1"
@@ -75,8 +76,10 @@ concurrency:
 
 env:
   QT_BASE_DIR: D:\a\Qt
-  QMLCACHE_DIR: D:\a\.qmlcachegen-cache
-  AUTOGEN_CACHE_DIR: D:\a\.autogen-cache
+  META_CACHE_DIR: D:\a\.meta-cache
+  QMLCACHE_DIR: D:\a\.meta-cache\qmlcache
+  AUTOGEN_CACHE_DIR: D:\a\.meta-cache\autogen
+  TOOLS_CACHE_DIR: D:\a\.meta-cache\tools
   FBUILD_CACHE_DIR: D:\a\.fbuild-cache
   FASTBUILD_TEMP_PATH: D:\a\.fbtmp
   FASTBUILD_VERSION: "1.21"
@@ -93,6 +96,8 @@ jobs:
       ref: ${{ steps.resolve.outputs.ref }}
       commit_sha: ${{ steps.resolve.outputs.commit_sha }}
       short_sha: ${{ steps.resolve.outputs.short_sha }}
+      muse_sha: ${{ steps.resolve.outputs.muse_sha }}
+      muse_deps_sha: ${{ steps.resolve.outputs.muse_deps_sha }}
       branch_slug: ${{ steps.resolve.outputs.branch_slug }}
       base_ref: ${{ steps.resolve.outputs.base_ref }}
       build_number: ${{ steps.resolve.outputs.build_number }}
@@ -148,8 +153,20 @@ jobs:
             BRANCH_SLUG="ref"
           fi
 
-          # Extract Qt version and modules from the target commit's build_windows.yml.
-          WORKFLOW_TEXT=$(gh api "repos/${TARGET_REPO}/contents/.github/workflows/build_windows.yml?ref=${COMMIT_SHA}" --jq '.content' | base64 -d)
+          # Fetch build_windows.yml and submodule tree SHAs in parallel.
+          WF_TMP=$(mktemp)
+          TREE_TMP=$(mktemp)
+          gh api "repos/${TARGET_REPO}/contents/.github/workflows/build_windows.yml?ref=${COMMIT_SHA}" --jq '.content' | base64 -d > "$WF_TMP" &
+          PID_WF=$!
+          gh api "repos/${TARGET_REPO}/git/trees/${COMMIT_SHA}" > "$TREE_TMP" &
+          PID_TREE=$!
+          wait "$PID_WF"
+          wait "$PID_TREE"
+
+          WORKFLOW_TEXT=$(cat "$WF_TMP")
+          MUSE_SHA=$(jq -r '.tree[] | select(.path == "muse" and .type == "commit") | .sha' "$TREE_TMP" | head -n1 || true)
+          MUSE_DEPS_SHA=$(jq -r '.tree[] | select(.path == "muse_deps" and .type == "commit") | .sha' "$TREE_TMP" | head -n1 || true)
+          rm -f "$WF_TMP" "$TREE_TMP"
 
           if [ -n "$INPUT_QT_VERSION" ]; then
             QT_VERSION="$INPUT_QT_VERSION"
@@ -253,6 +270,8 @@ jobs:
             echo "ref=${TARGET_REF}"
             echo "commit_sha=${COMMIT_SHA}"
             echo "short_sha=${SHORT_SHA}"
+            echo "muse_sha=${MUSE_SHA}"
+            echo "muse_deps_sha=${MUSE_DEPS_SHA}"
             echo "branch_slug=${BRANCH_SLUG}"
             echo "base_ref=${BASE_REF}"
             echo "build_number=${BUILD_NUMBER}"
@@ -266,7 +285,7 @@ jobs:
             echo "node_matrix=${NODE_MATRIX}"
           } >> "$GITHUB_OUTPUT"
 
-          echo "Target: ${TARGET_REPO}@${TARGET_REF} (${SHORT_SHA}), Qt ${QT_VERSION}, base_ref=${BASE_REF}, should_build=${SHOULD_BUILD}"
+          echo "Target: ${TARGET_REPO}@${TARGET_REF} (${SHORT_SHA}, muse=${MUSE_SHA:0:8}, muse_deps=${MUSE_DEPS_SHA:0:8}), Qt ${QT_VERSION}, base_ref=${BASE_REF}, should_build=${SHOULD_BUILD}"
           echo "Cluster: dist=${DIST_ENABLED}, total_nodes=${TOTAL_NODES}, coordinators=${COORDINATOR_COUNT}, workers=${WORKER_COUNT}, tailscale_secrets=${HAS_TAILSCALE}"
 
   node:
@@ -282,6 +301,8 @@ jobs:
     steps:
       - name: Checkout ci repo
         uses: actions/checkout@v7
+        with:
+          path: _ci
 
       - name: Connect to Tailscale
         if: needs.prepare.outputs.dist_enabled == 'true'
@@ -302,7 +323,7 @@ jobs:
           TOTAL_NODES: ${{ needs.prepare.outputs.total_nodes }}
           COORDINATOR_COUNT: ${{ needs.prepare.outputs.coordinator_count }}
           NODE_PREFIX: fbn-${{ github.run_id }}-${{ github.run_attempt }}-
-          ELECTION_BENCH_SECONDS: "2.0"
+          ELECTION_BENCH_SECONDS: "0.5"
         run: |
           set -euo pipefail
 
@@ -339,7 +360,7 @@ jobs:
             localport="${FASTBUILD_PORT}" \
             profile=any >/dev/null
 
-          cp ./scripts/elect_coordinator.py "${RUNNER_TEMP}/elect_coordinator.py"
+          cp ./_ci/scripts/elect_coordinator.py "${RUNNER_TEMP}/elect_coordinator.py"
           python3 "${RUNNER_TEMP}/elect_coordinator.py"
 
       # -----------------------------------------------------------------------
@@ -431,68 +452,6 @@ jobs:
       # -----------------------------------------------------------------------
       # Coordinator path (runs on Primary and Secondary sharded coordinators)
       # -----------------------------------------------------------------------
-      - name: Build Go helpers
-        if: steps.elect.outputs.role == 'coordinator'
-        shell: bash
-        run: |
-          set -euo pipefail
-          go build -ldflags="-s -w" -o "${RUNNER_TEMP}/" ./cmd/...
-          cp ./scripts/resolve_msvc_extra_files.py "${RUNNER_TEMP}/resolve_msvc_extra_files.py"
-          cp ./scripts/shard_sync.py "${RUNNER_TEMP}/shard_sync.py"
-          ls -lh "${RUNNER_TEMP}/qmlcachegen-cache.exe" "${RUNNER_TEMP}/fbuild-unity-order.exe" "${RUNNER_TEMP}/fbuild-progress.exe"
-
-      - name: Install FASTBuild
-        if: steps.elect.outputs.role == 'coordinator'
-        shell: bash
-        run: |
-          set -euo pipefail
-          TEMP_POSIX="$(cygpath -u "${RUNNER_TEMP}")"
-          FBUILD_DIR="${TEMP_POSIX}/fastbuild"
-          mkdir -p "$FBUILD_DIR"
-          curl -fsSL -o "${TEMP_POSIX}/fastbuild.zip" \
-            "https://www.fastbuild.org/downloads/v${FASTBUILD_VERSION}/FASTBuild-Windows-x64-v${FASTBUILD_VERSION}.zip"
-          7z x -y "${TEMP_POSIX}/fastbuild.zip" "-o$(cygpath -w "$FBUILD_DIR")" >/dev/null
-          FBUILD_EXE=$(find "$FBUILD_DIR" -iname "FBuild.exe" -print -quit)
-          if [ -z "$FBUILD_EXE" ]; then
-            echo "::error::FBuild.exe not found in extracted archive"
-            exit 1
-          fi
-          FBUILD_BIN_DIR="$(dirname "$FBUILD_EXE")"
-          echo "$(cygpath -w "$FBUILD_BIN_DIR")" >> "$GITHUB_PATH"
-          "$FBUILD_EXE" -version
-
-      - name: Checkout MuseScore
-        if: steps.elect.outputs.role == 'coordinator'
-        uses: actions/checkout@v7
-        with:
-          repository: ${{ needs.prepare.outputs.repository }}
-          ref: ${{ needs.prepare.outputs.commit_sha }}
-          submodules: recursive
-          clean: true
-
-      - name: Configure build metadata
-        if: steps.elect.outputs.role == 'coordinator'
-        shell: bash
-        env:
-          BUILD_NUMBER: ${{ needs.prepare.outputs.build_number }}
-          BRANCH_SLUG: ${{ needs.prepare.outputs.branch_slug }}
-          SHORT_SHA: ${{ needs.prepare.outputs.short_sha }}
-        run: |
-          set -euo pipefail
-          bash ./buildscripts/ci/tools/make_build_mode_env.sh -e workflow_dispatch -m devel
-          BUILD_MODE=$(cat ./build.artifacts/env/build_mode.env)
-          bash ./buildscripts/ci/tools/make_build_number.sh "$BUILD_NUMBER"
-          bash ./buildscripts/ci/tools/make_revision_env.sh
-          MUSESCORE_REVISION=$(tr -d '\r\n' < ./build.artifacts/env/build_revision.env)
-
-          UPLOAD_ARTIFACT_NAME="$(tr '":<>|*?/\\' '_' <<< "MU4_${BUILD_NUMBER}_Win_portable_${BRANCH_SLUG}_${SHORT_SHA}")"
-          {
-            echo "BUILD_MODE=${BUILD_MODE}"
-            echo "BUILD_NUMBER=${BUILD_NUMBER}"
-            echo "MUSESCORE_REVISION=${MUSESCORE_REVISION}"
-            echo "UPLOAD_ARTIFACT_NAME=${UPLOAD_ARTIFACT_NAME}"
-          } >> "$GITHUB_ENV"
-
       - name: Restore Qt cache
         id: restore-qt
         if: steps.elect.outputs.role == 'coordinator'
@@ -522,67 +481,6 @@ jobs:
           path: ${{ env.QT_BASE_DIR }}
           key: qt-win-x64-${{ needs.prepare.outputs.qt_version }}-${{ needs.prepare.outputs.qt_modules_hash }}
 
-      - name: Export Qt environment and install qmlcachegen wrapper
-        if: steps.elect.outputs.role == 'coordinator'
-        shell: bash
-        env:
-          QT_VERSION: ${{ needs.prepare.outputs.qt_version }}
-        run: |
-          set -euo pipefail
-          QT_ROOT_WIN="${QT_BASE_DIR}\\${QT_VERSION}\\msvc2022_64"
-          QT_ROOT_POSIX="$(cygpath -u "$QT_ROOT_WIN")"
-          QT_BIN_POSIX="${QT_ROOT_POSIX}/bin"
-
-          {
-            echo "QT_ROOT_DIR=${QT_ROOT_WIN}"
-            echo "QT_PLUGIN_PATH=${QT_ROOT_WIN}\\plugins"
-            echo "QML2_IMPORT_PATH=${QT_ROOT_WIN}\\qml"
-          } >> "$GITHUB_ENV"
-          echo "${QT_ROOT_WIN}\\bin" >> "$GITHUB_PATH"
-
-          if [ ! -f "${QT_BIN_POSIX}/qmlcachegen.exe" ]; then
-            echo "::error::qmlcachegen.exe not found at ${QT_BIN_POSIX}"
-            exit 1
-          fi
-
-          # Preserve the original binary and install the cache wrapper in place.
-          if [ ! -f "${QT_BIN_POSIX}/qmlcachegen.real.exe" ]; then
-            mv "${QT_BIN_POSIX}/qmlcachegen.exe" "${QT_BIN_POSIX}/qmlcachegen.real.exe"
-          fi
-          cp "${RUNNER_TEMP}/qmlcachegen-cache.exe" "${QT_BIN_POSIX}/qmlcachegen.exe"
-
-          BIN_HASH=$(sha256sum "${QT_BIN_POSIX}/qmlcachegen.real.exe" | awk '{print $1}')
-          MOC_HASH=""
-          if [ -f "${QT_BIN_POSIX}/moc.exe" ]; then
-            MOC_HASH=$(sha256sum "${QT_BIN_POSIX}/moc.exe" | awk '{print $1}')
-          fi
-          UIC_HASH=""
-          if [ -f "${QT_BIN_POSIX}/uic.exe" ]; then
-            UIC_HASH=$(sha256sum "${QT_BIN_POSIX}/uic.exe" | awk '{print $1}')
-          fi
-          STATS_WIN="$(cygpath -w "${RUNNER_TEMP}/qmlcachegen-stats.log")"
-          AUTOGEN_STATS_WIN="$(cygpath -w "${RUNNER_TEMP}/autogen-stats.log")"
-          REAL_WIN="$(cygpath -w "${QT_BIN_POSIX}/qmlcachegen.real.exe")"
-
-          mkdir -p "$(cygpath -u "$QMLCACHE_DIR")"
-          mkdir -p "$(cygpath -u "$AUTOGEN_CACHE_DIR")"
-          mkdir -p "$(cygpath -u "$FBUILD_CACHE_DIR")"
-          mkdir -p "$(cygpath -u "$FASTBUILD_TEMP_PATH")"
-
-          {
-            echo "QMLCACHEGEN_REAL=${REAL_WIN}"
-            echo "QMLCACHEGEN_CACHE_DIR=${QMLCACHE_DIR}"
-            echo "QMLCACHEGEN_STATS_FILE=${STATS_WIN}"
-            echo "QMLCACHEGEN_QT_ROOT=${QT_ROOT_WIN}"
-            echo "QMLCACHEGEN_BASE_DIR=${GITHUB_WORKSPACE}"
-            echo "QMLCACHEGEN_BIN_HASH=${BIN_HASH}"
-            echo "AUTOGEN_CACHE_DIR=${AUTOGEN_CACHE_DIR}"
-            echo "AUTOGEN_STATS_FILE=${AUTOGEN_STATS_WIN}"
-            echo "AUTOGEN_QT_ROOT=${QT_ROOT_WIN}"
-            echo "AUTOGEN_MOC_HASH=${MOC_HASH}"
-            echo "AUTOGEN_UIC_HASH=${UIC_HASH}"
-          } >> "$GITHUB_ENV"
-
       - name: Restore FASTBuild cache
         id: restore-fbuild
         if: steps.elect.outputs.role == 'coordinator' && inputs.clean_cache != true && inputs.skip_fbuild_cache != true
@@ -594,62 +492,176 @@ jobs:
             fbuild-win-qt${{ needs.prepare.outputs.qt_version }}-std-${{ needs.prepare.outputs.branch_slug }}-
             fbuild-win-qt${{ needs.prepare.outputs.qt_version }}-std-${{ needs.prepare.outputs.base_ref }}-
 
-      - name: Restore qmlcachegen cache
-        id: restore-qmlcache
+      - name: Restore meta cache (qmlcache, autogen, tools)
+        id: restore-meta
         if: steps.elect.outputs.role == 'coordinator' && inputs.clean_cache != true
         uses: actions/cache/restore@v6
         with:
-          path: ${{ env.QMLCACHE_DIR }}
-          key: qmlcache-win-qt${{ needs.prepare.outputs.qt_version }}-${{ needs.prepare.outputs.branch_slug }}-${{ needs.prepare.outputs.short_sha }}-
+          path: ${{ env.META_CACHE_DIR }}
+          key: meta-win-qt${{ needs.prepare.outputs.qt_version }}-${{ needs.prepare.outputs.branch_slug }}-${{ needs.prepare.outputs.short_sha }}-
           restore-keys: |
-            qmlcache-win-qt${{ needs.prepare.outputs.qt_version }}-${{ needs.prepare.outputs.branch_slug }}-
-            qmlcache-win-qt${{ needs.prepare.outputs.qt_version }}-${{ needs.prepare.outputs.base_ref }}-
+            meta-win-qt${{ needs.prepare.outputs.qt_version }}-${{ needs.prepare.outputs.branch_slug }}-
+            meta-win-qt${{ needs.prepare.outputs.qt_version }}-${{ needs.prepare.outputs.base_ref }}-
 
-      - name: Restore autogen cache
-        id: restore-autogen
-        if: steps.elect.outputs.role == 'coordinator' && inputs.clean_cache != true
-        uses: actions/cache/restore@v6
-        with:
-          path: ${{ env.AUTOGEN_CACHE_DIR }}
-          key: autogen-win-qt${{ needs.prepare.outputs.qt_version }}-${{ needs.prepare.outputs.branch_slug }}-${{ needs.prepare.outputs.short_sha }}-
-          restore-keys: |
-            autogen-win-qt${{ needs.prepare.outputs.qt_version }}-${{ needs.prepare.outputs.branch_slug }}-
-            autogen-win-qt${{ needs.prepare.outputs.qt_version }}-${{ needs.prepare.outputs.base_ref }}-
-
-      - name: Setup Windows build environment
-        if: steps.elect.outputs.role == 'coordinator'
-        shell: cmd
-        run: |
-          CALL buildscripts\ci\windows\setup.bat --portable ON || exit /b 1
-
-      - name: Generate _en.ts files
+      - name: Prepare workspace and tools
         if: steps.elect.outputs.role == 'coordinator'
         shell: bash
         env:
-          LUPDATE_ARGS: ""
-          POSTPROCESS_ARGS: "--warn-only --generate-placeholder-translations"
-          POSTPROCESS_LAUNCHER: "python3 -X utf8"
-        run: |
-          set -euo pipefail
-          FBUILD_BEFORE=$(find "$(cygpath -u "$FBUILD_CACHE_DIR")" -type f 2>/dev/null | wc -l | tr -d ' ')
-          echo "FBUILD_COUNT_BEFORE=${FBUILD_BEFORE}" >> "$GITHUB_ENV"
-          if [ -f "./tools/translations/run_lupdate.sh" ]; then
-            bash ./tools/translations/run_lupdate.sh
-          fi
-
-      - name: Discover FASTBuild workers
-        if: steps.elect.outputs.role == 'coordinator' && needs.prepare.outputs.dist_enabled == 'true'
-        shell: bash
-        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_REPO: ${{ needs.prepare.outputs.repository }}
+          COMMIT_SHA: ${{ needs.prepare.outputs.commit_sha }}
+          MUSE_SHA: ${{ needs.prepare.outputs.muse_sha }}
+          MUSE_DEPS_SHA: ${{ needs.prepare.outputs.muse_deps_sha }}
+          BUILD_NUMBER: ${{ needs.prepare.outputs.build_number }}
+          BRANCH_SLUG: ${{ needs.prepare.outputs.branch_slug }}
+          SHORT_SHA: ${{ needs.prepare.outputs.short_sha }}
+          QT_VERSION: ${{ needs.prepare.outputs.qt_version }}
+          DIST_ENABLED: ${{ needs.prepare.outputs.dist_enabled }}
           EXPECTED_WORKERS: ${{ needs.prepare.outputs.worker_count }}
           ASSIGNED_WORKER_HOSTS: ${{ steps.elect.outputs.assigned_worker_hosts }}
           OTHER_SECONDARY_IPS: ${{ steps.elect.outputs.other_secondary_ips }}
           SHARD_COUNT: ${{ steps.elect.outputs.shard_count }}
           NODE_PREFIX: fbn-${{ github.run_id }}-${{ github.run_attempt }}-
           SELF_HOSTNAME: fbn-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.node }}
+          LUPDATE_ARGS: ""
+          POSTPROCESS_ARGS: "--warn-only --generate-placeholder-translations"
+          POSTPROCESS_LAUNCHER: "python3 -X utf8"
         run: |
           set -euo pipefail
-          python3 - <<'PY'
+
+          TEMP_POSIX="$(cygpath -u "${RUNNER_TEMP}")"
+          TOOLS_POSIX="$(cygpath -u "${TOOLS_CACHE_DIR}")"
+          FBUILD_POSIX="$(cygpath -u "${FBUILD_CACHE_DIR}")"
+          QMLCACHE_POSIX="$(cygpath -u "${QMLCACHE_DIR}")"
+          AUTOGEN_POSIX="$(cygpath -u "${AUTOGEN_CACHE_DIR}")"
+          mkdir -p "$TOOLS_POSIX/bin" "$TOOLS_POSIX/fastbuild" "$FBUILD_POSIX" "$QMLCACHE_POSIX" "$AUTOGEN_POSIX" "$(cygpath -u "$FASTBUILD_TEMP_PATH")"
+
+          cp ./_ci/scripts/resolve_msvc_extra_files.py "${RUNNER_TEMP}/resolve_msvc_extra_files.py"
+          cp ./_ci/scripts/shard_sync.py "${RUNNER_TEMP}/shard_sync.py"
+
+          TOOLS_HASH=$((
+            find _ci/cmd -type f | LC_ALL=C sort | xargs sha256sum
+            sha256sum _ci/go.mod _ci/go.sum
+            echo "fastbuild=${FASTBUILD_VERSION}"
+          ) | sha256sum | cut -c1-16)
+
+          TAR_EXE="/c/Windows/System32/tar.exe"
+          download_tarball() {
+            local repo="$1"
+            local sha="$2"
+            local dest_posix="$3"
+            mkdir -p "$dest_posix"
+            local dest_win
+            dest_win="$(cygpath -w "$dest_posix")"
+            if curl -fsSL "https://codeload.github.com/${repo}/tar.gz/${sha}" \
+              | "$TAR_EXE" -xzf - --strip-components=1 -C "$dest_win"; then
+              return 0
+            fi
+            curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" \
+              "https://api.github.com/repos/${repo}/tarball/${sha}" \
+              | "$TAR_EXE" -xzf - --strip-components=1 -C "$dest_win"
+          }
+
+          SUB_MUSE="/d/a/_sub_muse_${GITHUB_RUN_ID}_${RANDOM}"
+          SUB_DEPS="/d/a/_sub_deps_${GITHUB_RUN_ID}_${RANDOM}"
+          rm -rf "$SUB_MUSE" "$SUB_DEPS"
+
+          # 1) Download MuseScore + muse + muse_deps tarballs concurrently (skipping dev-docs).
+          download_tarball "$TARGET_REPO" "$COMMIT_SHA" "." &
+          PID_MS=$!
+
+          PID_MUSE=""
+          if [ -n "$MUSE_SHA" ]; then
+            download_tarball "musescore/muse_framework" "$MUSE_SHA" "$SUB_MUSE" &
+            PID_MUSE=$!
+          fi
+
+          PID_DEPS=""
+          if [ -n "$MUSE_DEPS_SHA" ]; then
+            download_tarball "musescore/muse_deps" "$MUSE_DEPS_SHA" "$SUB_DEPS" &
+            PID_DEPS=$!
+          fi
+
+          # 2) Prepare Go helpers, FASTBuild, and PortableApps launcher (cached in META_CACHE_DIR/tools).
+          TOOLS_FLAG="${TEMP_POSIX}/tools-updated.flag"
+          rm -f "$TOOLS_FLAG"
+          (
+            set -euo pipefail
+            CACHED_HASH=""
+            if [ -f "${TOOLS_POSIX}/tools.hash" ]; then
+              CACHED_HASH=$(tr -d '\r\n' < "${TOOLS_POSIX}/tools.hash")
+            fi
+            FBUILD_EXE=$(find "${TOOLS_POSIX}/fastbuild" -iname "FBuild.exe" -print -quit 2>/dev/null || true)
+            LAUNCHER_EXE="${TOOLS_POSIX}/portableappslauncher/Launcher/PortableApps.comLauncherGenerator.exe"
+
+            NEED_GO="false"
+            if [ "$CACHED_HASH" != "$TOOLS_HASH" ] \
+              || [ ! -f "${TOOLS_POSIX}/bin/qmlcachegen-cache.exe" ] \
+              || [ ! -f "${TOOLS_POSIX}/bin/fbuild-unity-order.exe" ] \
+              || [ ! -f "${TOOLS_POSIX}/bin/fbuild-progress.exe" ] \
+              || [ ! -f "${TOOLS_POSIX}/bin/autogen-cache.exe" ]; then
+              NEED_GO="true"
+            fi
+
+            PID_GO=""
+            if [ "$NEED_GO" = "true" ]; then
+              echo "Building Go helpers (tools hash ${TOOLS_HASH})..."
+              (cd _ci && go build -ldflags="-s -w" -o "${TOOLS_POSIX}/bin/" ./cmd/...) &
+              PID_GO=$!
+            fi
+
+            PID_FB=""
+            if [ -z "$FBUILD_EXE" ] || [ "$CACHED_HASH" != "$TOOLS_HASH" ]; then
+              echo "Downloading FASTBuild v${FASTBUILD_VERSION}..."
+              (
+                set -euo pipefail
+                rm -rf "${TOOLS_POSIX}/fastbuild"
+                mkdir -p "${TOOLS_POSIX}/fastbuild"
+                curl -fsSL -o "${TEMP_POSIX}/fastbuild.zip" \
+                  "https://www.fastbuild.org/downloads/v${FASTBUILD_VERSION}/FASTBuild-Windows-x64-v${FASTBUILD_VERSION}.zip"
+                7z x -y "${TEMP_POSIX}/fastbuild.zip" "-o$(cygpath -w "${TOOLS_POSIX}/fastbuild")" >/dev/null
+              ) &
+              PID_FB=$!
+            fi
+
+            PID_PA=""
+            if [ ! -f "$LAUNCHER_EXE" ]; then
+              echo "Downloading PortableApps.com Launcher..."
+              (
+                set -euo pipefail
+                rm -rf "${TOOLS_POSIX}/portableappslauncher"
+                mkdir -p "${TOOLS_POSIX}/portableappslauncher"
+                curl -fsSL -o "${TEMP_POSIX}/portableappslauncher.zip" \
+                  "https://s3.amazonaws.com/utils.musescore.org/portableappslauncher.zip"
+                7z x -y "${TEMP_POSIX}/portableappslauncher.zip" "-o$(cygpath -w "${TOOLS_POSIX}/portableappslauncher")" >/dev/null
+              ) &
+              PID_PA=$!
+            fi
+
+            if [ -n "$PID_GO" ]; then wait "$PID_GO"; fi
+            if [ -n "$PID_FB" ]; then wait "$PID_FB"; fi
+            if [ -n "$PID_PA" ]; then wait "$PID_PA"; fi
+
+            if [ -n "$PID_GO" ] || [ -n "$PID_FB" ] || [ -n "$PID_PA" ]; then
+              printf '%s\n' "$TOOLS_HASH" > "${TOOLS_POSIX}/tools.hash"
+              echo "true" > "$TOOLS_FLAG"
+            else
+              echo "Reused cached Go helpers, FASTBuild, and PortableApps launcher (${TOOLS_HASH})."
+            fi
+
+            cp "${TOOLS_POSIX}/bin/qmlcachegen-cache.exe" "${RUNNER_TEMP}/qmlcachegen-cache.exe"
+            cp "${TOOLS_POSIX}/bin/fbuild-unity-order.exe" "${RUNNER_TEMP}/fbuild-unity-order.exe"
+            cp "${TOOLS_POSIX}/bin/fbuild-progress.exe" "${RUNNER_TEMP}/fbuild-progress.exe"
+            cp "${TOOLS_POSIX}/bin/autogen-cache.exe" "${RUNNER_TEMP}/autogen-cache.exe"
+          ) &
+          PID_TOOLS=$!
+
+          # 3) Discover FASTBuild workers over Tailscale concurrently.
+          WORKERS_ENV_FILE="${TEMP_POSIX}/workers.env"
+          rm -f "$WORKERS_ENV_FILE"
+          PID_WORKERS=""
+          if [ "$DIST_ENABLED" = "true" ]; then
+            python3 - "$WORKERS_ENV_FILE" <<'PY' &
           import json
           import os
           import shutil
@@ -658,6 +670,7 @@ jobs:
           import sys
           import time
 
+          out_file = sys.argv[1]
           shard_count = int(os.environ.get("SHARD_COUNT") or "1")
           assigned_raw = os.environ.get("ASSIGNED_WORKER_HOSTS", "").strip()
           assigned_order = [h.strip().lower() for h in assigned_raw.split(",") if h.strip()]
@@ -680,13 +693,13 @@ jobs:
 
           def probe(ip: str) -> bool:
               try:
-                  with socket.create_connection((ip, port), timeout=1.5):
+                  with socket.create_connection((ip, port), timeout=1.0):
                       return True
               except OSError:
                   return False
 
           start = time.time()
-          deadline = start + 120.0
+          deadline = start + 60.0
           ready: dict[str, str] = {}
           while expected > 0 and time.time() < deadline:
               out = subprocess.check_output([ts, "status", "--json"], text=True)
@@ -704,16 +717,15 @@ jobs:
                       print(f"Worker ready (+{time.time() - start:.1f}s): {host} ({ipv4}:{port})")
               if len(ready) >= expected:
                   break
-              time.sleep(1.0)
+              if len(ready) > 0 and (time.time() - start) >= 12.0:
+                  break
+              time.sleep(0.25)
 
           if assigned_order:
-              # Preserve fastest-first worker order assigned by elect_coordinator.py.
               ordered_ips = [ready[h] for h in assigned_order if h in ready]
           else:
               ordered_ips = [ready[h] for h in sorted(ready)]
 
-          # Append other Secondary coordinator IPs so FASTBuild connects as soon as
-          # finished Secondaries morph into FBuildWorker.exe.
           for ip in extra_sec_ips:
               if ip not in ordered_ips:
                   ordered_ips.append(ip)
@@ -724,9 +736,104 @@ jobs:
 
           workers_env = ";".join(ordered_ips)
           print(f"Discovered {len(ready)}/{expected} workers (+{len(extra_sec_ips)} secondary overflow) in {time.time() - start:.1f}s: {workers_env}")
-          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as fh:
+          with open(out_file, "w", encoding="utf-8") as fh:
               fh.write(f"FASTBUILD_WORKERS={workers_env}\n")
           PY
+            PID_WORKERS=$!
+          fi
+
+          # Wait for all parallel download/build/discovery tasks.
+          wait "$PID_MS"
+          if [ -n "$PID_MUSE" ]; then
+            wait "$PID_MUSE"
+            rm -rf muse
+            mv "$SUB_MUSE" muse
+          fi
+          if [ -n "$PID_DEPS" ]; then
+            wait "$PID_DEPS"
+            rm -rf muse_deps
+            mv "$SUB_DEPS" muse_deps
+          fi
+          wait "$PID_TOOLS"
+          if [ -n "$PID_WORKERS" ]; then
+            wait "$PID_WORKERS"
+          fi
+
+          if [ -f "$WORKERS_ENV_FILE" ]; then
+            cat "$WORKERS_ENV_FILE" >> "$GITHUB_ENV"
+          fi
+
+          FBUILD_EXE=$(find "${TOOLS_POSIX}/fastbuild" -iname "FBuild.exe" -print -quit)
+          if [ -z "$FBUILD_EXE" ]; then
+            echo "::error::FBuild.exe not found in ${TOOLS_POSIX}/fastbuild"
+            exit 1
+          fi
+          FBUILD_BIN_DIR="$(dirname "$FBUILD_EXE")"
+          echo "$(cygpath -w "$FBUILD_BIN_DIR")" >> "$GITHUB_PATH"
+
+          QT_ROOT_WIN="${QT_BASE_DIR}\\${QT_VERSION}\\msvc2022_64"
+          QT_ROOT_POSIX="$(cygpath -u "$QT_ROOT_WIN")"
+          QT_BIN_POSIX="${QT_ROOT_POSIX}/bin"
+          echo "${QT_ROOT_WIN}\\bin" >> "$GITHUB_PATH"
+
+          if [ ! -f "${QT_BIN_POSIX}/qmlcachegen.exe" ]; then
+            echo "::error::qmlcachegen.exe not found at ${QT_BIN_POSIX}"
+            exit 1
+          fi
+          if [ ! -f "${QT_BIN_POSIX}/qmlcachegen.real.exe" ]; then
+            mv "${QT_BIN_POSIX}/qmlcachegen.exe" "${QT_BIN_POSIX}/qmlcachegen.real.exe"
+          fi
+          cp "${RUNNER_TEMP}/qmlcachegen-cache.exe" "${QT_BIN_POSIX}/qmlcachegen.exe"
+
+          BIN_HASH=$(sha256sum "${QT_BIN_POSIX}/qmlcachegen.real.exe" | awk '{print $1}')
+          MOC_HASH=""
+          if [ -f "${QT_BIN_POSIX}/moc.exe" ]; then
+            MOC_HASH=$(sha256sum "${QT_BIN_POSIX}/moc.exe" | awk '{print $1}')
+          fi
+          UIC_HASH=""
+          if [ -f "${QT_BIN_POSIX}/uic.exe" ]; then
+            UIC_HASH=$(sha256sum "${QT_BIN_POSIX}/uic.exe" | awk '{print $1}')
+          fi
+
+          bash ./buildscripts/ci/tools/make_build_mode_env.sh -e workflow_dispatch -m devel
+          BUILD_MODE=$(tr -d '\r\n' < ./build.artifacts/env/build_mode.env)
+          bash ./buildscripts/ci/tools/make_build_number.sh "$BUILD_NUMBER"
+          bash ./buildscripts/ci/tools/make_revision_env.sh "${COMMIT_SHA:0:7}"
+          MUSESCORE_REVISION=$(tr -d '\r\n' < ./build.artifacts/env/build_revision.env)
+          UPLOAD_ARTIFACT_NAME="$(tr '":<>|*?/\\' '_' <<< "MU4_${BUILD_NUMBER}_Win_portable_${BRANCH_SLUG}_${SHORT_SHA}")"
+
+          FBUILD_BEFORE=$(find "$FBUILD_POSIX" -type f 2>/dev/null | wc -l | tr -d ' ')
+          TOOLS_UPDATED="false"
+          if [ -f "$TOOLS_FLAG" ]; then
+            TOOLS_UPDATED="true"
+          fi
+
+          if [ -f "./tools/translations/run_lupdate.sh" ]; then
+            PATH="${QT_BIN_POSIX}:${PATH}" bash ./tools/translations/run_lupdate.sh
+          fi
+
+          {
+            echo "BUILD_MODE=${BUILD_MODE}"
+            echo "BUILD_NUMBER=${BUILD_NUMBER}"
+            echo "MUSESCORE_REVISION=${MUSESCORE_REVISION}"
+            echo "UPLOAD_ARTIFACT_NAME=${UPLOAD_ARTIFACT_NAME}"
+            echo "QT_ROOT_DIR=${QT_ROOT_WIN}"
+            echo "QT_PLUGIN_PATH=${QT_ROOT_WIN}\\plugins"
+            echo "QML2_IMPORT_PATH=${QT_ROOT_WIN}\\qml"
+            echo "QMLCACHEGEN_REAL=$(cygpath -w "${QT_BIN_POSIX}/qmlcachegen.real.exe")"
+            echo "QMLCACHEGEN_CACHE_DIR=${QMLCACHE_DIR}"
+            echo "QMLCACHEGEN_STATS_FILE=$(cygpath -w "${RUNNER_TEMP}/qmlcachegen-stats.log")"
+            echo "QMLCACHEGEN_QT_ROOT=${QT_ROOT_WIN}"
+            echo "QMLCACHEGEN_BASE_DIR=${GITHUB_WORKSPACE}"
+            echo "QMLCACHEGEN_BIN_HASH=${BIN_HASH}"
+            echo "AUTOGEN_CACHE_DIR=${AUTOGEN_CACHE_DIR}"
+            echo "AUTOGEN_STATS_FILE=$(cygpath -w "${RUNNER_TEMP}/autogen-stats.log")"
+            echo "AUTOGEN_QT_ROOT=${QT_ROOT_WIN}"
+            echo "AUTOGEN_MOC_HASH=${MOC_HASH}"
+            echo "AUTOGEN_UIC_HASH=${UIC_HASH}"
+            echo "FBUILD_COUNT_BEFORE=${FBUILD_BEFORE}"
+            echo "TOOLS_UPDATED=${TOOLS_UPDATED}"
+          } >> "$GITHUB_ENV"
 
       - name: Configure and build with FASTBuild
         if: steps.elect.outputs.role == 'coordinator'
@@ -747,6 +854,20 @@ jobs:
           )
           ECHO VS_INSTALL_DIR: %VS_INSTALL_DIR%
           CALL "%VS_INSTALL_DIR%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+
+          SET LLD_LINK_PATH=
+          IF EXIST "C:\Program Files\LLVM\bin\lld-link.exe" (
+            SET LLD_LINK_PATH=C:/Program Files/LLVM/bin/lld-link.exe
+          ) ELSE IF EXIST "%VS_INSTALL_DIR%\VC\Tools\Llvm\x64\bin\lld-link.exe" (
+            SET LLD_LINK_PATH=%VS_INSTALL_DIR:\=/%/VC/Tools/Llvm/x64/bin/lld-link.exe
+          )
+          SET LLD_LINK_ARG=
+          IF DEFINED LLD_LINK_PATH (
+            SET LLD_LINK_ARG="-DCMAKE_LINKER=%LLD_LINK_PATH%"
+            ECHO Linker: lld-link (%LLD_LINK_PATH%)
+          ) ELSE (
+            ECHO Linker: MSVC link.exe (lld-link.exe not found)
+          )
 
           cmake --version
           FBuild.exe -version
@@ -784,6 +905,7 @@ jobs:
             -DMUSE_COMPILE_USE_PCH=OFF ^
             -DMUSE_COMPILE_USE_COMPILER_CACHE=OFF ^
             -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT= ^
+            %LLD_LINK_ARG% ^
             -DCMAKE_FASTBUILD_CACHE_PATH=D:/a/.fbuild-cache ^
             -DCMAKE_FASTBUILD_USE_LIGHTCACHE=OFF ^
             -DCMAKE_FASTBUILD_DISABLE_OUTPUT_PRECHECK_EXEC=ON || exit /b 1
@@ -797,6 +919,7 @@ jobs:
             -shard-index %SHARD_INDEX% ^
             -shard-weights "%SHARD_WEIGHTS%" ^
             -shard-manifest-out "%RUNNER_TEMP%\shard-manifest.json" ^
+            -phase3-bff fbuild-link.bff ^
             -stats-out "%RUNNER_TEMP%\fbuild-stats.json" ^
             fbuild.bff || exit /b 1
 
@@ -842,8 +965,12 @@ jobs:
           ECHO === Primary Phase 2: Waiting for %EXPECTED_SECONDARIES% secondary shard .lib uploads ===
           python3 "%RUNNER_TEMP%\shard_sync.py" --mode wait --done-file "%LIBS_DONE%" --secondary-jobs "%SECONDARY_JOB_NAMES%" --timeout 900 || (python3 "%RUNNER_TEMP%\shard_sync.py" --mode shutdown --port %FASTBUILD_PORT% & type "%SYNC_LOG%" & exit /b 1)
 
-          ECHO === Primary Phase 3: Final link (all) ===
-          FBuild.exe -config fbuild.bff -cache -summary all || (python3 "%RUNNER_TEMP%\shard_sync.py" --mode shutdown --port %FASTBUILD_PORT% & type "%SYNC_LOG%" & exit /b 1)
+          ECHO === Primary Phase 3: Final link ===
+          IF EXIST fbuild-link.bff (
+            FBuild.exe -config fbuild-link.bff -summary phase3_link || FBuild.exe -config fbuild.bff -cache -summary all || (python3 "%RUNNER_TEMP%\shard_sync.py" --mode shutdown --port %FASTBUILD_PORT% & type "%SYNC_LOG%" & exit /b 1)
+          ) ELSE (
+            FBuild.exe -config fbuild.bff -cache -summary all || (python3 "%RUNNER_TEMP%\shard_sync.py" --mode shutdown --port %FASTBUILD_PORT% & type "%SYNC_LOG%" & exit /b 1)
+          )
 
           cmake --install . || (python3 "%RUNNER_TEMP%\shard_sync.py" --mode shutdown --port %FASTBUILD_PORT% & type "%SYNC_LOG%" & exit /b 1)
 
@@ -904,7 +1031,8 @@ jobs:
           fi
 
           TEMP_POSIX="$(cygpath -u "${RUNNER_TEMP}")"
-          FBUILD_WORKER_EXE=$(find "${TEMP_POSIX}/fastbuild" -iname "FBuildWorker.exe" -print -quit)
+          TOOLS_POSIX="$(cygpath -u "${TOOLS_CACHE_DIR}")"
+          FBUILD_WORKER_EXE=$(find "${TOOLS_POSIX}/fastbuild" -iname "FBuildWorker.exe" -print -quit 2>/dev/null || true)
           if [ -z "$FBUILD_WORKER_EXE" ]; then
             echo "FBuildWorker.exe not found; exiting."
             exit 0
@@ -929,14 +1057,14 @@ jobs:
               echo "Primary finished (${STATE}); shutting down morphed FBuildWorker."
               break
             fi
-            sleep 10
+            sleep 5
           done
 
       - name: Generate PortableApps launcher
         if: steps.elect.outputs.is_primary == 'true' && needs.prepare.outputs.is_warmup != 'true'
         shell: cmd
         run: |
-          CALL C:\portableappslauncher\Launcher\PortableApps.comLauncherGenerator.exe %CD%\build.install || exit /b 1
+          CALL "%TOOLS_CACHE_DIR%\portableappslauncher\Launcher\PortableApps.comLauncherGenerator.exe" %CD%\build.install || exit /b 1
           dir /b build.install\*.exe || exit /b 1
 
       - name: Upload PortableApps artifact
@@ -945,7 +1073,7 @@ jobs:
         with:
           name: ${{ env.UPLOAD_ARTIFACT_NAME }}
           path: build.install
-          compression-level: 1
+          compression-level: 0
           retention-days: 7
 
       - name: Prepare caches and write summary
@@ -958,8 +1086,7 @@ jobs:
           BRANCH_SLUG: ${{ needs.prepare.outputs.branch_slug }}
           SHORT_SHA: ${{ needs.prepare.outputs.short_sha }}
           RESTORED_FBUILD: ${{ steps.restore-fbuild.outputs.cache-matched-key }}
-          RESTORED_QMLCACHE: ${{ steps.restore-qmlcache.outputs.cache-matched-key }}
-          RESTORED_AUTOGEN: ${{ steps.restore-autogen.outputs.cache-matched-key }}
+          RESTORED_META: ${{ steps.restore-meta.outputs.cache-matched-key }}
         run: |
           set -euo pipefail
           if [ -f "build.release/fbuild.bff" ]; then
@@ -974,9 +1101,11 @@ jobs:
           echo "$AUTOGEN_STATS"
 
           FBUILD_POSIX="$(cygpath -u "$FBUILD_CACHE_DIR")"
+          META_POSIX="$(cygpath -u "$META_CACHE_DIR")"
           QMLCACHE_POSIX="$(cygpath -u "$QMLCACHE_DIR")"
           AUTOGEN_POSIX="$(cygpath -u "$AUTOGEN_CACHE_DIR")"
           FBUILD_SIZE=$(du -sh "$FBUILD_POSIX" 2>/dev/null | awk '{print $1}' || echo "0")
+          META_SIZE=$(du -sh "$META_POSIX" 2>/dev/null | awk '{print $1}' || echo "0")
           FBUILD_COUNT=$(find "$FBUILD_POSIX" -type f 2>/dev/null | wc -l | tr -d ' ')
           QMLCACHE_FILES=$(find "$QMLCACHE_POSIX" -name "*.meta.json" -type f 2>/dev/null | wc -l | tr -d ' ')
           AUTOGEN_FILES=$(find "$AUTOGEN_POSIX" -name "*.meta.json" -type f 2>/dev/null | wc -l | tr -d ' ')
@@ -996,25 +1125,19 @@ jobs:
           if [ -z "$QML_MISSES" ]; then
             QML_MISSES="1"
           fi
-          SAVE_QMLCACHE="false"
-          if [ "$QMLCACHE_FILES" -gt 0 ]; then
-            if [ -z "$RESTORED_QMLCACHE" ] || [ "$QML_MISSES" -gt 0 ]; then
-              SAVE_QMLCACHE="true"
-            fi
-          fi
-
           AUTOGEN_MISSES=$(printf '%s' "$AUTOGEN_STATS" | sed -nE 's/.*, ([0-9]+) misses.*/\1/p')
           if [ -z "$AUTOGEN_MISSES" ]; then
             AUTOGEN_MISSES="1"
           fi
-          SAVE_AUTOGEN="false"
-          if [ "$AUTOGEN_FILES" -gt 0 ]; then
-            if [ -z "$RESTORED_AUTOGEN" ] || [ "$AUTOGEN_MISSES" -gt 0 ]; then
-              SAVE_AUTOGEN="true"
+
+          SAVE_META="false"
+          if [ "$QMLCACHE_FILES" -gt 0 ] || [ "$AUTOGEN_FILES" -gt 0 ]; then
+            if [ -z "$RESTORED_META" ] || [ "$QML_MISSES" -gt 0 ] || [ "$AUTOGEN_MISSES" -gt 0 ] || [ "${TOOLS_UPDATED:-false}" = "true" ]; then
+              SAVE_META="true"
             fi
           fi
 
-          echo "Cache save decisions: save_fbuild=${SAVE_FBUILD}, save_qmlcache=${SAVE_QMLCACHE}, save_autogen=${SAVE_AUTOGEN}"
+          echo "Cache save decisions: save_fbuild=${SAVE_FBUILD}, save_meta=${SAVE_META} (qml_misses=${QML_MISSES}, autogen_misses=${AUTOGEN_MISSES}, tools_updated=${TOOLS_UPDATED:-false})"
 
           {
             echo "### Build Summary"
@@ -1022,15 +1145,15 @@ jobs:
             echo "- Cluster: \`${{ needs.prepare.outputs.total_nodes }}\` nodes (distributed: \`${{ needs.prepare.outputs.dist_enabled }}\`, coordinators: \`${{ steps.elect.outputs.shard_count }}\`, primary: \`${{ steps.elect.outputs.primary_job_name }}\`)"
             echo "- Qt: \`${{ needs.prepare.outputs.qt_version }}\` (cache hit: \`${{ steps.restore-qt.outputs.cache-hit || 'false' }}\`)"
             echo "- FASTBuild cache: restored \`${RESTORED_FBUILD:-none}\`, total \`${FBUILD_COUNT}\` files (\`${FBUILD_SIZE}\`, delta \`${FBUILD_DELTA}\`, save: \`${SAVE_FBUILD}\`)"
-            echo "- ${QML_STATS} (restored \`${RESTORED_QMLCACHE:-none}\`, save: \`${SAVE_QMLCACHE}\`)"
-            echo "- ${AUTOGEN_STATS} (restored \`${RESTORED_AUTOGEN:-none}\`, save: \`${SAVE_AUTOGEN}\`)"
+            echo "- Meta cache (${META_SIZE}): restored \`${RESTORED_META:-none}\`, save: \`${SAVE_META}\`"
+            echo "  - ${QML_STATS}"
+            echo "  - ${AUTOGEN_STATS}"
           } >> "$GITHUB_STEP_SUMMARY"
 
           {
             echo "TS=$(date -u +"%Y%m%d-%H%M%S")"
             echo "save_fbuild=${SAVE_FBUILD}"
-            echo "save_qmlcache=${SAVE_QMLCACHE}"
-            echo "save_autogen=${SAVE_AUTOGEN}"
+            echo "save_meta=${SAVE_META}"
           } >> "$GITHUB_OUTPUT"
 
       - name: Save FASTBuild cache
@@ -1040,22 +1163,15 @@ jobs:
           path: ${{ env.FBUILD_CACHE_DIR }}
           key: fbuild-win-qt${{ needs.prepare.outputs.qt_version }}-std-${{ needs.prepare.outputs.branch_slug }}-${{ needs.prepare.outputs.short_sha }}-${{ steps.prepare-save.outputs.TS }}
 
-      - name: Save qmlcachegen cache
-        if: always() && steps.elect.outputs.is_primary == 'true' && steps.prepare-save.outputs.save_qmlcache == 'true'
+      - name: Save meta cache (qmlcache, autogen, tools)
+        if: always() && steps.elect.outputs.is_primary == 'true' && steps.prepare-save.outputs.save_meta == 'true'
         uses: actions/cache/save@v6
         with:
-          path: ${{ env.QMLCACHE_DIR }}
-          key: qmlcache-win-qt${{ needs.prepare.outputs.qt_version }}-${{ needs.prepare.outputs.branch_slug }}-${{ needs.prepare.outputs.short_sha }}-${{ steps.prepare-save.outputs.TS }}
-
-      - name: Save autogen cache
-        if: always() && steps.elect.outputs.is_primary == 'true' && steps.prepare-save.outputs.save_autogen == 'true'
-        uses: actions/cache/save@v6
-        with:
-          path: ${{ env.AUTOGEN_CACHE_DIR }}
-          key: autogen-win-qt${{ needs.prepare.outputs.qt_version }}-${{ needs.prepare.outputs.branch_slug }}-${{ needs.prepare.outputs.short_sha }}-${{ steps.prepare-save.outputs.TS }}
+          path: ${{ env.META_CACHE_DIR }}
+          key: meta-win-qt${{ needs.prepare.outputs.qt_version }}-${{ needs.prepare.outputs.branch_slug }}-${{ needs.prepare.outputs.short_sha }}-${{ steps.prepare-save.outputs.TS }}
 
       - name: Clean up superseded caches
-        if: always() && steps.elect.outputs.is_primary == 'true' && (steps.prepare-save.outputs.save_fbuild == 'true' || steps.prepare-save.outputs.save_qmlcache == 'true' || steps.prepare-save.outputs.save_autogen == 'true')
+        if: always() && steps.elect.outputs.is_primary == 'true' && (steps.prepare-save.outputs.save_fbuild == 'true' || steps.prepare-save.outputs.save_meta == 'true')
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -1066,7 +1182,7 @@ jobs:
 
           # Keep only the newest entry per (cache_type, qt_version, branch_slug).
           DELETE_IDS=$(printf '%s' "$CACHES" | jq -r '
-            map(select(.key | test("^(fbuild-win-qt[^-]+-std|qmlcache-win-qt[^-]+|autogen-win-qt[^-]+)-.+-[0-9a-f]{12}-[0-9]{8}-[0-9]{6}$")))
+            map(select(.key | test("^(fbuild-win-qt[^-]+-std|meta-win-qt[^-]+|qmlcache-win-qt[^-]+|autogen-win-qt[^-]+)-.+-[0-9a-f]{12}-[0-9]{8}-[0-9]{6}$")))
             | map(. + {
                 group: (.key | sub("-[0-9a-f]{12}-[0-9]{8}-[0-9]{6}$"; ""))
               })

@@ -30,10 +30,13 @@ type rewriteOptions struct {
   shardIndex            int
   shardWeights          []float64
   autogenCacheExe       string
+  emitPhase3BFF         bool
 }
 
 type rewriteResult struct {
   bffContent           string
+  phase3BFFContent     string
+  phase3Targets        int
   unityCount           int
   objectListCount      int
   writtenFiles         int
@@ -93,10 +96,11 @@ func main() {
   shardWeightsArg := flag.String("shard-weights", "", "optional comma-separated positive coordinator speed weights for sharding")
   shardManifestOut := flag.String("shard-manifest-out", "", "optional path to write JSON manifest of .lib paths owned by this shard")
   autogenCacheExe := flag.String("autogen-cache-exe", "", "optional path to autogen-cache wrapper executable for cmake_autogen Exec nodes")
+  phase3BFFOut := flag.String("phase3-bff", "", "optional path to write a minimal link-only BFF for Primary Phase 3 (skips already-run Execs)")
   flag.Parse()
 
   if flag.NArg() != 1 {
-    fmt.Fprintf(os.Stderr, "usage: %s [-msvc-extra-files file] [-stats-out file] [-worker-connection-limit N] [-decouple-compile-libs] [-shard-count K] [-shard-index S] [-shard-weights w1,w2,...] [-shard-manifest-out file] [-autogen-cache-exe path] <path-to-fbuild.bff>\n", os.Args[0])
+    fmt.Fprintf(os.Stderr, "usage: %s [-msvc-extra-files file] [-stats-out file] [-worker-connection-limit N] [-decouple-compile-libs] [-shard-count K] [-shard-index S] [-shard-weights w1,w2,...] [-shard-manifest-out file] [-autogen-cache-exe path] [-phase3-bff file] <path-to-fbuild.bff>\n", os.Args[0])
     os.Exit(2)
   }
 
@@ -113,6 +117,7 @@ func main() {
     shardIndex:            *shardIndex,
     shardWeights:          weights,
     autogenCacheExe:       strings.TrimSpace(*autogenCacheExe),
+    emitPhase3BFF:         strings.TrimSpace(*phase3BFFOut) != "",
   }
   if *extraFilesPath != "" {
     extras, err := readLinesFile(*extraFilesPath)
@@ -139,6 +144,13 @@ func main() {
   if err := os.WriteFile(bffPath, []byte(res.bffContent), 0644); err != nil {
     fmt.Fprintf(os.Stderr, "fbuild-unity-order: write %s: %v\n", bffPath, err)
     os.Exit(1)
+  }
+
+  if *phase3BFFOut != "" && res.phase3BFFContent != "" {
+    if err := os.WriteFile(*phase3BFFOut, []byte(res.phase3BFFContent), 0644); err != nil {
+      fmt.Fprintf(os.Stderr, "fbuild-unity-order: write %s: %v\n", *phase3BFFOut, err)
+      os.Exit(1)
+    }
   }
 
   if *statsOutPath != "" {
@@ -173,7 +185,7 @@ func main() {
   }
 
   fmt.Printf(
-    "fbuild-unity-order: materialized %d unity files (%d written, %d volatile isolated) across %d ObjectList blocks; fixed %d ObjectNode refs; updated %d MSVC compilers; emitted %d compile-deps, %d export-codegen, %d export-deps aliases and decoupled %d compile lib deps (%d in Exec); wrapped %d autogen Execs; shard=%d/%d (%d libs, %d stubbed); totals=%d objects, %d libs\n",
+    "fbuild-unity-order: materialized %d unity files (%d written, %d volatile isolated) across %d ObjectList blocks; fixed %d ObjectNode refs; updated %d MSVC compilers; emitted %d compile-deps, %d export-codegen, %d export-deps aliases and decoupled %d compile lib deps (%d in Exec); wrapped %d autogen Execs; shard=%d/%d (%d libs, %d stubbed, %d phase3 link targets); totals=%d objects, %d libs\n",
     res.unityCount,
     res.writtenFiles,
     res.isolatedVolatile,
@@ -190,6 +202,7 @@ func main() {
     opts.shardCount,
     len(res.shardLibs),
     res.stubbedRemoteLibs,
+    res.phase3Targets,
     res.totalObjects,
     res.totalLibraries,
   )
@@ -286,6 +299,7 @@ func rewriteBFFWithOptions(content string, bffDir string, opts rewriteOptions) (
   var afterPass2 []string
   objListCount := 0
   objOwner := make(map[string]string)
+  objFilesByList := make(map[string][]string)
 
   for i := 0; i < len(stripped); {
     m := objListStartRe.FindStringSubmatch(stripped[i])
@@ -309,7 +323,7 @@ func rewriteBFFWithOptions(content string, bffDir string, opts rewriteOptions) (
       objListCount++
     }
 
-    recordOwnedObjects(objListName, rewritten, objOwner)
+    recordOwnedObjects(objListName, rewritten, objOwner, objFilesByList)
     afterPass2 = append(afterPass2, rewritten...)
     i = blockEnd + 1
   }
@@ -567,8 +581,20 @@ func rewriteBFFWithOptions(content string, bffDir string, opts rewriteOptions) (
     }
   }
 
+  var phase3BFFContent string
+  phase3Targets := 0
+  if opts.emitPhase3BFF && shardCount > 1 && shardIndex == 1 {
+    var err error
+    phase3BFFContent, phase3Targets, err = buildPhase3LinkBFF(output, plan, objFilesByList)
+    if err != nil {
+      return rewriteResult{}, fmt.Errorf("build phase3 link BFF: %w", err)
+    }
+  }
+
   return rewriteResult{
     bffContent:           strings.Join(output, "\n"),
+    phase3BFFContent:     phase3BFFContent,
+    phase3Targets:        phase3Targets,
     unityCount:           len(unities),
     objectListCount:      objListCount,
     writtenFiles:         writtenCount,
@@ -808,8 +834,14 @@ func pathBase(p string) string {
   return p[idx+1:]
 }
 
-func recordOwnedObjects(objListName string, blockLines []string, objOwner map[string]string) {
+func recordOwnedObjects(
+  objListName string,
+  blockLines []string,
+  objOwner map[string]string,
+  objFilesByList map[string][]string,
+) {
   var outPath string
+  var inputRoot string
   outExt := ".obj"
   keepBaseExt := false
   var inputFiles []string
@@ -821,6 +853,8 @@ func recordOwnedObjects(objListName string, blockLines []string, objOwner map[st
         outPath = sm[2]
       } else if sm[1] == "CompilerOutputExtension" {
         outExt = sm[2]
+      } else if sm[1] == "CompilerInputFilesRoot" {
+        inputRoot = sm[2]
       }
       i++
       continue
@@ -847,15 +881,29 @@ func recordOwnedObjects(objListName string, blockLines []string, objOwner map[st
     return
   }
 
+  normRoot := ""
+  if inputRoot != "" {
+    normRoot = strings.TrimRight(strings.ReplaceAll(inputRoot, "\\", "/"), "/") + "/"
+  }
+
   for _, src := range inputFiles {
-    base := pathBase(src)
-    if !keepBaseExt {
-      if dot := strings.LastIndexByte(base, '.'); dot >= 0 {
-        base = base[:dot]
+    rel := pathBase(src)
+    if normRoot != "" {
+      srcSlash := strings.ReplaceAll(src, "\\", "/")
+      if len(srcSlash) > len(normRoot) && strings.EqualFold(srcSlash[:len(normRoot)], normRoot) {
+        rel = srcSlash[len(normRoot):]
       }
     }
-    objPath := strings.TrimRight(outPath, "/\\") + "/" + base + outExt
+    if !keepBaseExt {
+      slashIdx := strings.LastIndexByte(rel, '/')
+      dot := strings.LastIndexByte(rel, '.')
+      if dot > slashIdx {
+        rel = rel[:dot]
+      }
+    }
+    objPath := strings.TrimRight(outPath, "/\\") + "/" + rel + outExt
     objOwner[normObjKey(objPath)] = objListName
+    objFilesByList[objListName] = append(objFilesByList[objListName], objPath)
   }
 }
 
@@ -2240,4 +2288,280 @@ func wrapAutogenExecBlock(blockLines []string, bffDir string, autogenCacheExe st
   }
   return blockLines, true, nil
 }
+
+// buildPhase3LinkBFF builds a minimal link-only BFF containing only Settings,
+// top-level variable definitions, and the Executable()/DLL() targets that were
+// deferred to Phase 3 (because they depend on remote-shard static libraries).
+// Stripping .PreBuildDependencies and expanding ObjectList/Library names directly
+// to their on-disk .obj/.res/.lib files avoids re-running hundreds of ExecAlways
+// nodes that Primary Phase 1 already executed moments earlier.
+func buildPhase3LinkBFF(
+  outputLines []string,
+  plan shardPlan,
+  objFilesByList map[string][]string,
+) (string, int, error) {
+  depsByNode := make(map[string][]string)
+  aliasTargets := make(map[string][]string)
+  remoteLibOutputs := make(map[string]bool, len(plan.remoteLibs))
+  for libName := range plan.remoteLibs {
+    if outPath := plan.libOutput[libName]; outPath != "" {
+      remoteLibOutputs[normObjKey(outPath)] = true
+    }
+  }
+
+  for i := 0; i < len(outputLines); {
+    var nodeNames []string
+    var props []string
+    isLinker := false
+    var aliasName string
+
+    if am := aliasStartRe.FindStringSubmatch(outputLines[i]); am != nil {
+      aliasName = am[2]
+      nodeNames = []string{am[2]}
+      props = []string{"Targets"}
+    } else if om := objListStartRe.FindStringSubmatch(outputLines[i]); om != nil {
+      nodeNames = []string{om[2]}
+      props = []string{"PreBuildDependencies"}
+    } else if lm := libraryStartRe.FindStringSubmatch(outputLines[i]); lm != nil {
+      nodeNames = []string{lm[2]}
+      props = []string{"PreBuildDependencies", "LibrarianAdditionalInputs"}
+    } else if dm := dllStartRe.FindStringSubmatch(outputLines[i]); dm != nil {
+      isLinker = true
+      if dm[2] != "" {
+        nodeNames = append(nodeNames, dm[2])
+      }
+      props = []string{"PreBuildDependencies", "Libraries", "Libraries2"}
+    } else if xm := exeStartRe.FindStringSubmatch(outputLines[i]); xm != nil {
+      isLinker = true
+      if xm[2] != "" {
+        nodeNames = append(nodeNames, xm[2])
+      }
+      props = []string{"PreBuildDependencies", "Libraries", "Libraries2"}
+    } else if em := execStartRe.FindStringSubmatch(outputLines[i]); em != nil && em[2] != "" {
+      nodeNames = []string{em[2]}
+      props = []string{"PreBuildDependencies", "ExecInput"}
+    } else {
+      i++
+      continue
+    }
+
+    blockEnd, err := findBlockEnd(outputLines, i+1)
+    if err != nil {
+      return "", 0, fmt.Errorf("node at line %d: %w", i+1, err)
+    }
+    block := outputLines[i : blockEnd+1]
+
+    if isLinker {
+      if outPath := parseStringPropFromBlock(block, "LinkerOutput"); outPath != "" {
+        nodeNames = append(nodeNames, outPath, normObjKey(outPath))
+      }
+    }
+
+    var deps []string
+    for _, prop := range props {
+      items, err := parseArrayPropFromBlock(block, prop)
+      if err != nil {
+        return "", 0, err
+      }
+      deps = append(deps, items...)
+      if aliasName != "" && prop == "Targets" {
+        aliasTargets[aliasName] = append(aliasTargets[aliasName], items...)
+      }
+    }
+    for _, name := range nodeNames {
+      depsByNode[name] = append(depsByNode[name], deps...)
+    }
+    i = blockEnd + 1
+  }
+
+  memo := make(map[string]bool)
+  visiting := make(map[string]bool)
+  var reachesRemote func(name string) bool
+  reachesRemote = func(name string) bool {
+    if plan.remoteLibs[name] || remoteLibOutputs[normObjKey(name)] {
+      return true
+    }
+    if val, ok := memo[name]; ok {
+      return val
+    }
+    if visiting[name] {
+      return false
+    }
+    visiting[name] = true
+    found := false
+    deps := depsByNode[name]
+    if len(deps) == 0 {
+      deps = depsByNode[normObjKey(name)]
+    }
+    for _, dep := range deps {
+      if reachesRemote(dep) {
+        found = true
+        break
+      }
+    }
+    visiting[name] = false
+    memo[name] = found
+    return found
+  }
+
+  var expandInput func(item string, seen map[string]bool, out *[]string)
+  expandInput = func(item string, seen map[string]bool, out *[]string) {
+    if objs, ok := objFilesByList[item]; ok {
+      for _, obj := range objs {
+        key := normObjKey(obj)
+        if !seen[key] {
+          seen[key] = true
+          *out = append(*out, obj)
+        }
+      }
+      return
+    }
+    if libPath, ok := plan.libOutput[item]; ok && libPath != "" {
+      key := normObjKey(libPath)
+      if !seen[key] {
+        seen[key] = true
+        *out = append(*out, libPath)
+      }
+      return
+    }
+    if targets, ok := aliasTargets[item]; ok {
+      for _, t := range targets {
+        expandInput(t, seen, out)
+      }
+      return
+    }
+    key := normObjKey(item)
+    if !seen[key] {
+      seen[key] = true
+      *out = append(*out, item)
+    }
+  }
+
+  var phase3Lines []string
+  var linkTargets []string
+
+  for i := 0; i < len(outputLines); {
+    line := outputLines[i]
+    if settingsStartRe.MatchString(line) {
+      blockEnd, err := findBlockEnd(outputLines, i+1)
+      if err != nil {
+        return "", 0, fmt.Errorf("Settings at line %d: %w", i+1, err)
+      }
+      phase3Lines = append(phase3Lines, outputLines[i:blockEnd+1]...)
+      i = blockEnd + 1
+      continue
+    }
+
+    if compilerStartRe.MatchString(line) ||
+      objListStartRe.MatchString(line) ||
+      libraryStartRe.MatchString(line) ||
+      execStartRe.MatchString(line) ||
+      aliasStartRe.MatchString(line) {
+      blockEnd, err := findBlockEnd(outputLines, i+1)
+      if err != nil {
+        return "", 0, fmt.Errorf("block at line %d: %w", i+1, err)
+      }
+      i = blockEnd + 1
+      continue
+    }
+
+    var targetName string
+    isLinker := false
+    if dm := dllStartRe.FindStringSubmatch(line); dm != nil {
+      isLinker = true
+      targetName = dm[2]
+    } else if xm := exeStartRe.FindStringSubmatch(line); xm != nil {
+      isLinker = true
+      targetName = xm[2]
+    }
+
+    if isLinker {
+      blockEnd, err := findBlockEnd(outputLines, i+1)
+      if err != nil {
+        return "", 0, fmt.Errorf("linker block at line %d: %w", i+1, err)
+      }
+      block := outputLines[i : blockEnd+1]
+      outPath := parseStringPropFromBlock(block, "LinkerOutput")
+      lookupName := targetName
+      if lookupName == "" {
+        lookupName = outPath
+      }
+      if lookupName != "" && reachesRemote(lookupName) {
+        rewritten, err := rewriteLinkerBlockForPhase3(block, expandInput)
+        if err != nil {
+          return "", 0, err
+        }
+        phase3Lines = append(phase3Lines, rewritten...)
+        linkTargets = append(linkTargets, lookupName)
+      }
+      i = blockEnd + 1
+      continue
+    }
+
+    // Preserve top-level variable definitions, comments, and struct helpers.
+    phase3Lines = append(phase3Lines, line)
+    i++
+  }
+
+  if len(linkTargets) == 0 {
+    return "", 0, nil
+  }
+
+  phase3Lines = append(phase3Lines, formatAliasBlock("", "phase3_link", linkTargets)...)
+  return strings.Join(phase3Lines, "\n"), len(linkTargets), nil
+}
+
+func rewriteLinkerBlockForPhase3(
+  blockLines []string,
+  expandInput func(item string, seen map[string]bool, out *[]string),
+) ([]string, error) {
+  var out []string
+  for i := 0; i < len(blockLines); {
+    line := blockLines[i]
+    if am := assignArrRe.FindStringSubmatch(line); am != nil {
+      prop := am[2]
+      if prop == "PreBuildDependencies" {
+        _, endIdx, err := parseArray(blockLines, i)
+        if err != nil {
+          return nil, err
+        }
+        i = endIdx + 1
+        continue
+      }
+      if prop == "Libraries" || prop == "Libraries2" {
+        items, endIdx, err := parseArray(blockLines, i)
+        if err != nil {
+          return nil, err
+        }
+        seen := make(map[string]bool, len(items))
+        var expanded []string
+        for _, item := range items {
+          expandInput(item, seen, &expanded)
+        }
+        out = append(out, formatBFFArray(am[1], prop, expanded)...)
+        i = endIdx + 1
+        continue
+      }
+    }
+    if sm := assignStrRe.FindStringSubmatch(line); sm != nil {
+      if sm[1] == "PreBuildDependencies" {
+        i++
+        continue
+      }
+      if sm[1] == "Libraries" || sm[1] == "Libraries2" {
+        seen := make(map[string]bool)
+        var expanded []string
+        expandInput(sm[2], seen, &expanded)
+        indent := line[:len(line)-len(strings.TrimLeft(line, " \t"))]
+        out = append(out, formatBFFArray(indent, sm[1], expanded)...)
+        i++
+        continue
+      }
+    }
+    out = append(out, line)
+    i++
+  }
+  return out, nil
+}
+
 

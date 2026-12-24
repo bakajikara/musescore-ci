@@ -85,14 +85,16 @@ def _bench_worker(duration_sec: float) -> float:
     if not corpus:
         return 0.0
 
-    # Warm up imports and verify parseability before timing.
+    # Warm up imports on two files before timing to avoid multi-second pre-bench overhead.
     valid_corpus: list[tuple[str, bytes]] = []
-    for text, raw in corpus:
+    for text, raw in corpus[:2]:
         try:
             ast.parse(text)
             valid_corpus.append((text, raw))
         except SyntaxError:
             continue
+    for text, raw in corpus[2:]:
+        valid_corpus.append((text, raw))
 
     if not valid_corpus:
         return 0.0
@@ -110,7 +112,7 @@ def _bench_worker(duration_sec: float) -> float:
     return total_bytes / (1024.0 * 1024.0)
 
 
-def run_cpu_benchmark(duration_sec: float = 2.0, workers: int | None = None) -> float:
+def run_cpu_benchmark(duration_sec: float = 0.5, workers: int | None = None) -> float:
     """Measure aggregate multi-core parsing+compression throughput in MB/s."""
     worker_count = workers if workers is not None else max(1, os.cpu_count() or 1)
     start = time.perf_counter()
@@ -341,14 +343,15 @@ def run_referee_election(
     state: ElectionState,
     coordinator_count: int = 1,
     strategy: str = "fastest",
-    collect_window_sec: float = 15.0,
-    max_wait_sec: float = 35.0,
-    ack_wait_sec: float = 8.0,
+    collect_window_sec: float = 4.0,
+    max_wait_sec: float = 25.0,
+    ack_wait_sec: float = 3.0,
 ) -> dict[str, Any]:
     """Collect benchmark scores from peers, assign coordinators/workers, and serve the decision."""
     scores: dict[int, dict[str, Any]] = {int(self_entry["node"]): self_entry}
     start = time.time()
     first_peer_time: float | None = None
+    quorum = min(total_nodes, max(coordinator_count + 2, int((total_nodes * 4 + 4) // 5)))
 
     while True:
         now = time.time()
@@ -356,15 +359,19 @@ def run_referee_election(
             break
         if now - start >= max_wait_sec:
             break
-        if first_peer_time is not None and (now - first_peer_time) >= collect_window_sec:
-            break
+        if first_peer_time is not None:
+            since_first = now - first_peer_time
+            if since_first >= collect_window_sec:
+                break
+            if len(scores) >= quorum and since_first >= 2.5:
+                break
 
         _, peers = get_tailscale_peers(prefix)
         pending = [(node_idx, ip) for node_idx, ip in sorted(peers.items()) if node_idx not in scores]
         if pending:
             with concurrent.futures.ThreadPoolExecutor(max_workers=min(20, len(pending))) as pool:
                 future_map = {
-                    pool.submit(http_get_json, ip, port, "/score", 1.0): (node_idx, ip)
+                    pool.submit(http_get_json, ip, port, "/score", 0.8): (node_idx, ip)
                     for node_idx, ip in pending
                 }
                 for fut in concurrent.futures.as_completed(future_map):
@@ -387,7 +394,7 @@ def run_referee_election(
                     )
 
         if len(scores) < total_nodes:
-            time.sleep(0.5)
+            time.sleep(0.15)
 
     ordered = [scores[k] for k in sorted(scores)]
     assignment = assign_cluster_roles(ordered, coordinator_count=coordinator_count, strategy=strategy)
@@ -421,7 +428,7 @@ def run_referee_election(
     while time.time() < ack_deadline:
         if state.acked_count() >= expected_acks:
             break
-        time.sleep(0.25)
+        time.sleep(0.1)
 
     return decision
 
@@ -447,7 +454,14 @@ def detect_leader_via_github_api(total_nodes: int) -> dict[str, Any] | None:
     except (OSError, subprocess.SubprocessError, ValueError):
         return None
 
-    coord_steps = {"Build Go helpers", "Install FASTBuild", "Checkout MuseScore", "Configure and build with FASTBuild"}
+    coord_steps = {
+        "Prepare workspace and tools",
+        "Build Go helpers",
+        "Install FASTBuild",
+        "Checkout MuseScore",
+        "Restore Qt cache",
+        "Configure and build with FASTBuild",
+    }
     for job in data.get("jobs") or []:
         name = str(job.get("name") or "")
         if not name.startswith("node (") or not name.endswith(f"/{total_nodes})"):
@@ -498,15 +512,15 @@ def run_participant_election(
     while time.time() < deadline:
         _, peers = get_tailscale_peers(prefix)
         if 1 in peers:
-            resp = http_get_json(peers[1], port, f"/decision?from={node_idx}", timeout=1.0)
+            resp = http_get_json(peers[1], port, f"/decision?from={node_idx}", timeout=0.8)
             if resp and resp.get("status") == "decided":
                 return resp
             if resp and resp.get("status") == "pending":
-                time.sleep(0.5)
+                time.sleep(0.15)
                 continue
 
         now = time.time()
-        if (now - start) >= 15.0 and (now - last_api_check) >= 5.0:
+        if (now - start) >= 8.0 and (now - last_api_check) >= 4.0:
             last_api_check = now
             api_decision = detect_leader_via_github_api(total_nodes)
             if api_decision is not None:
@@ -517,7 +531,7 @@ def run_participant_election(
                 )
                 return api_decision
 
-        time.sleep(0.5)
+        time.sleep(0.15)
 
     raise RuntimeError(f"Timed out after {max_wait_sec:.0f}s waiting for election decision from referee node 1")
 
@@ -712,7 +726,7 @@ def main() -> int:
     total_nodes = int(os.environ["TOTAL_NODES"])
     prefix = os.environ["NODE_PREFIX"]
     port = int(os.environ.get("ELECTION_PORT", os.environ.get("FASTBUILD_PORT", "31264")))
-    bench_sec = float(os.environ.get("ELECTION_BENCH_SECONDS", "2.0"))
+    bench_sec = float(os.environ.get("ELECTION_BENCH_SECONDS", "0.5"))
     coordinator_count = int(os.environ.get("COORDINATOR_COUNT", "1"))
     strategy = os.environ.get("COORDINATOR_STRATEGY", "fastest")
 
