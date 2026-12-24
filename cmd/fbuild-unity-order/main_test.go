@@ -963,5 +963,78 @@ func TestRewriteBFFWrapsAutogenExecDirectAndBat(t *testing.T) {
   }
 }
 
+func TestRewriteBFFIsolatesVolatileMacroFilesFromUnity(t *testing.T) {
+  tmpDir := t.TempDir()
+  srcDir := filepath.Join(tmpDir, "src")
+  subDir := filepath.Join(srcDir, "sub")
+  if err := os.MkdirAll(subDir, 0755); err != nil {
+    t.Fatal(err)
+  }
+
+  stable := filepath.Join(srcDir, "stable.cpp")
+  about := filepath.Join(srcDir, "aboutmodel.cpp")
+  dupA := filepath.Join(srcDir, "dup.cpp")
+  dupB := filepath.Join(subDir, "dup.cpp")
+
+  if err := os.WriteFile(stable, []byte("int stable() { return 1; }\n"), 0644); err != nil {
+    t.Fatal(err)
+  }
+  if err := os.WriteFile(about, []byte("const char* ts() { return __DATE__ \" \" __TIME__; }\n"), 0644); err != nil {
+    t.Fatal(err)
+  }
+  if err := os.WriteFile(dupA, []byte("const char* a() { return __TIME__; }\n"), 0644); err != nil {
+    t.Fatal(err)
+  }
+  if err := os.WriteFile(dupB, []byte("int b() { return 2; }\n"), 0644); err != nil {
+    t.Fatal(err)
+  }
+
+  unityDir := filepath.Join(tmpDir, "unity")
+  input := strings.Join([]string{
+    "  Unity( 'appshell_Unity_1' )",
+    "  {",
+    "    .UnityOutputPath = '" + filepath.ToSlash(unityDir) + "'",
+    "    .UnityOutputPattern = 'appshell_Unity_1.cpp'",
+    "    .UnityInputFiles = {",
+    "      '" + filepath.ToSlash(stable) + "',",
+    "      '" + filepath.ToSlash(about) + "',",
+    "      '" + filepath.ToSlash(dupA) + "',",
+    "      '" + filepath.ToSlash(dupB) + "',",
+    "    }",
+    "  }",
+    "  ObjectList( 'appshell_objs' )",
+    "  {",
+    "    .CompilerOutputPath = '" + filepath.ToSlash(filepath.Join(tmpDir, "obj")) + "'",
+    "    .CompilerInputUnity = { 'appshell_Unity_1' }",
+    "  }",
+    "",
+  }, "\n")
+
+  res, err := rewriteBFF(input, tmpDir)
+  if err != nil {
+    t.Fatalf("rewriteBFF failed: %v", err)
+  }
+  if res.isolatedVolatile != 1 {
+    t.Fatalf("expected 1 isolated volatile file (aboutmodel.cpp only, skipping colliding dup.cpp), got %d", res.isolatedVolatile)
+  }
+
+  unityBytes, err := os.ReadFile(filepath.Join(unityDir, "appshell_Unity_1.cpp"))
+  if err != nil {
+    t.Fatal(err)
+  }
+  unityText := string(unityBytes)
+  if strings.Contains(unityText, "aboutmodel.cpp") {
+    t.Fatalf("aboutmodel.cpp must be isolated out of unity TU:\n%s", unityText)
+  }
+  for _, kept := range []string{"stable.cpp", "src/dup.cpp", "src/sub/dup.cpp"} {
+    if !strings.Contains(unityText, kept) {
+      t.Fatalf("expected %s to remain in unity TU:\n%s", kept, unityText)
+    }
+  }
+  if !strings.Contains(res.bffContent, "'"+filepath.ToSlash(about)+"'") {
+    t.Fatalf("expected isolated aboutmodel.cpp as standalone CompilerInputFiles entry:\n%s", res.bffContent)
+  }
+}
+
 
 

@@ -46,6 +46,7 @@ type rewriteResult struct {
   decoupledDeps        int
   decoupledExecs       int
   wrappedAutogenExecs  int
+  isolatedVolatile     int
   totalObjects         int
   totalLibraries       int
   shardLibs            []string
@@ -79,6 +80,7 @@ var (
   assignIntRe     = regexp.MustCompile(`^(\s*)\.([A-Za-z0-9_]+)\s*=\s*[0-9]+\s*$`)
   assignArrRe     = regexp.MustCompile(`^(\s*)\.([A-Za-z0-9_]+)\s*=\s*(\{.*)?$`)
   quotedItemRe    = regexp.MustCompile(`'([^']*)'`)
+  volatileMacroRe = regexp.MustCompile(`\b(?:__DATE__|__TIME__|MUSE_APP_BUILD_NUMBER|CMAKE_BUILD_NUMBER)\b`)
 )
 
 func main() {
@@ -171,9 +173,10 @@ func main() {
   }
 
   fmt.Printf(
-    "fbuild-unity-order: materialized %d unity files (%d written) across %d ObjectList blocks; fixed %d ObjectNode refs; updated %d MSVC compilers; emitted %d compile-deps, %d export-codegen, %d export-deps aliases and decoupled %d compile lib deps (%d in Exec); wrapped %d autogen Execs; shard=%d/%d (%d libs, %d stubbed); totals=%d objects, %d libs\n",
+    "fbuild-unity-order: materialized %d unity files (%d written, %d volatile isolated) across %d ObjectList blocks; fixed %d ObjectNode refs; updated %d MSVC compilers; emitted %d compile-deps, %d export-codegen, %d export-deps aliases and decoupled %d compile lib deps (%d in Exec); wrapped %d autogen Execs; shard=%d/%d (%d libs, %d stubbed); totals=%d objects, %d libs\n",
     res.unityCount,
     res.writtenFiles,
+    res.isolatedVolatile,
     res.objectListCount,
     res.fixedObjRefs,
     res.updatedMSVC,
@@ -266,8 +269,9 @@ func rewriteBFFWithOptions(content string, bffDir string, opts rewriteOptions) (
   // Write each unity source file in the exact UnityInputFiles order emitted by CMake.
   expandedByName := make(map[string][]string, len(unities))
   writtenCount := 0
+  isolatedVolatile := 0
   for name, spec := range unities {
-    expanded, wrote, err := materializeUnity(spec, bffDir)
+    expanded, wrote, isolated, err := materializeUnity(spec, bffDir)
     if err != nil {
       return rewriteResult{}, fmt.Errorf("materialize Unity(%s): %w", name, err)
     }
@@ -275,6 +279,7 @@ func rewriteBFFWithOptions(content string, bffDir string, opts rewriteOptions) (
     if wrote {
       writtenCount++
     }
+    isolatedVolatile += isolated
   }
 
   // Pass 2: replace .CompilerInputUnity inside ObjectList() blocks and index owned .obj paths.
@@ -576,6 +581,7 @@ func rewriteBFFWithOptions(content string, bffDir string, opts rewriteOptions) (
     decoupledDeps:        decoupledDeps,
     decoupledExecs:       decoupledExecs,
     wrappedAutogenExecs:  wrappedAutogenExecs,
+    isolatedVolatile:     isolatedVolatile,
     totalObjects:         len(objOwner),
     totalLibraries:       totalLibraries,
     shardLibs:            plan.ownLibs,
@@ -687,17 +693,34 @@ func parseArray(lines []string, assignLineIdx int) ([]string, int, error) {
   return nil, -1, errors.New("unterminated array")
 }
 
-func materializeUnity(spec unitySpec, bffDir string) ([]string, bool, error) {
+func materializeUnity(spec unitySpec, bffDir string) ([]string, bool, int, error) {
   excludedSet := make(map[string]bool, len(spec.excludedFiles))
+  baseCounts := make(map[string]int, len(spec.inputFiles)+len(spec.excludedFiles))
   for _, f := range spec.excludedFiles {
     excludedSet[f] = true
+    baseCounts[strings.ToLower(pathBase(f))]++
+  }
+  for _, f := range spec.inputFiles {
+    if !excludedSet[f] {
+      baseCounts[strings.ToLower(pathBase(f))]++
+    }
+  }
+
+  var activeInputs []string
+  for _, f := range spec.inputFiles {
+    if !excludedSet[f] {
+      activeInputs = append(activeInputs, f)
+    }
   }
 
   var included []string
-  for _, f := range spec.inputFiles {
-    if !excludedSet[f] {
-      included = append(included, f)
+  var isolated []string
+  for _, f := range activeInputs {
+    if len(activeInputs) > 1 && baseCounts[strings.ToLower(pathBase(f))] == 1 && sourceUsesVolatileMacro(f, bffDir) {
+      isolated = append(isolated, f)
+      continue
     }
+    included = append(included, f)
   }
 
   var expanded []string
@@ -718,7 +741,7 @@ func materializeUnity(spec unitySpec, bffDir string) ([]string, bool, error) {
       diskDir = filepath.Join(bffDir, diskDir)
     }
     if err := os.MkdirAll(diskDir, 0755); err != nil {
-      return nil, false, err
+      return nil, false, 0, err
     }
 
     diskPath := filepath.Join(diskDir, spec.outputPattern)
@@ -726,7 +749,7 @@ func materializeUnity(spec unitySpec, bffDir string) ([]string, bool, error) {
     existing, err := os.ReadFile(diskPath)
     if err != nil || !bytes.Equal(existing, newBytes) {
       if err := os.WriteFile(diskPath, newBytes, 0644); err != nil {
-        return nil, false, err
+        return nil, false, 0, err
       }
       wrote = true
     }
@@ -735,12 +758,28 @@ func materializeUnity(spec unitySpec, bffDir string) ([]string, bool, error) {
     expanded = append(expanded, bffFilePath)
   }
 
-  // Keep excluded files as standalone compilation inputs.
+  // Keep volatile-macro and excluded files as standalone compilation inputs so
+  // per-build timestamps do not poison the FASTBuild cache for the entire unity TU.
+  for _, f := range isolated {
+    expanded = append(expanded, f)
+  }
   for _, f := range spec.excludedFiles {
     expanded = append(expanded, f)
   }
 
-  return expanded, wrote, nil
+  return expanded, wrote, len(isolated), nil
+}
+
+func sourceUsesVolatileMacro(srcPath string, bffDir string) bool {
+  diskPath := srcPath
+  if !filepath.IsAbs(diskPath) && !isWindowsAbs(diskPath) {
+    diskPath = filepath.Join(bffDir, diskPath)
+  }
+  raw, err := os.ReadFile(diskPath)
+  if err != nil {
+    return false
+  }
+  return volatileMacroRe.Match(raw)
 }
 
 func isWindowsAbs(p string) bool {

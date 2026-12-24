@@ -986,7 +986,7 @@ jobs:
           EXACT_FBUILD_PREFIX="fbuild-win-qt${QT_VERSION}-std-${BRANCH_SLUG}-${SHORT_SHA}-"
           SAVE_FBUILD="false"
           if [ "$FBUILD_COUNT" -gt 0 ]; then
-            if [ "$IS_WARMUP" = "true" ] || [[ "$RESTORED_FBUILD" != "${EXACT_FBUILD_PREFIX}"* ]] || [ "$FBUILD_DELTA" -gt 5 ]; then
+            if [ "$IS_WARMUP" = "true" ] || [[ "$RESTORED_FBUILD" != "${EXACT_FBUILD_PREFIX}"* ]] || [ "$FBUILD_DELTA" -gt 2 ]; then
               SAVE_FBUILD="true"
             fi
           fi
