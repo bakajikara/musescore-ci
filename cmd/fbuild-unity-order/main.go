@@ -2,6 +2,8 @@ package main
 
 import (
   "bytes"
+  "crypto/sha256"
+  "encoding/hex"
   "encoding/json"
   "errors"
   "flag"
@@ -22,6 +24,12 @@ type unitySpec struct {
   excludedFiles []string
 }
 
+type lreleasePending struct {
+  TS  string `json:"ts"`
+  QM  string `json:"qm"`
+  Key string `json:"key"`
+}
+
 type rewriteOptions struct {
   msvcExtraFiles        []string
   workerConnectionLimit int
@@ -31,6 +39,8 @@ type rewriteOptions struct {
   shardWeights          []float64
   autogenCacheExe       string
   emitPhase3BFF         bool
+  lreleaseCacheDir      string
+  lreleaseVersion       string
 }
 
 type rewriteResult struct {
@@ -50,6 +60,9 @@ type rewriteResult struct {
   decoupledExecs       int
   wrappedAutogenExecs  int
   isolatedVolatile     int
+  lreleaseHits         int
+  lreleaseMisses       int
+  lreleasePending      []lreleasePending
   totalObjects         int
   totalLibraries       int
   shardLibs            []string
@@ -69,19 +82,19 @@ type shardManifest struct {
 }
 
 var (
-  unityHeaderRe   = regexp.MustCompile(`^(\s*)Unity\(\s*'([^']+)'\s*\)\s*$`)
-  objListStartRe  = regexp.MustCompile(`^(\s*)ObjectList\(\s*'([^']+)'\s*\)\s*$`)
-  compilerStartRe = regexp.MustCompile(`^(\s*)Compiler\(\s*'([^']+)'\s*\)\s*$`)
-  settingsStartRe = regexp.MustCompile(`^(\s*)Settings(?:\(\s*\))?\s*$`)
-  libraryStartRe  = regexp.MustCompile(`^(\s*)Library\(\s*'([^']+)'\s*\)\s*$`)
-  dllStartRe      = regexp.MustCompile(`^(\s*)DLL\(\s*(?:'([^']*)')?\s*\)\s*$`)
-  exeStartRe      = regexp.MustCompile(`^(\s*)Executable\(\s*(?:'([^']*)')?\s*\)\s*$`)
-  execStartRe     = regexp.MustCompile(`^(\s*)Exec\(\s*(?:'([^']*)')?\s*\)\s*$`)
-  aliasStartRe    = regexp.MustCompile(`^(\s*)Alias\(\s*'([^']+)'\s*\)\s*$`)
-  assignStrRe     = regexp.MustCompile(`^\s*\.([A-Za-z0-9_]+)\s*=\s*'([^']*)'\s*$`)
-  assignBoolRe    = regexp.MustCompile(`^\s*\.([A-Za-z0-9_]+)\s*=\s*(true|false)\s*$`)
-  assignIntRe     = regexp.MustCompile(`^(\s*)\.([A-Za-z0-9_]+)\s*=\s*[0-9]+\s*$`)
-  assignArrRe     = regexp.MustCompile(`^(\s*)\.([A-Za-z0-9_]+)\s*=\s*(\{.*)?$`)
+  unityHeaderRe         = regexp.MustCompile(`^(\s*)Unity\(\s*'([^']+)'\s*\)\s*$`)
+  objListStartRe        = regexp.MustCompile(`^(\s*)ObjectList\(\s*'([^']+)'\s*\)\s*$`)
+  compilerStartRe       = regexp.MustCompile(`^(\s*)Compiler\(\s*'([^']+)'\s*\)\s*$`)
+  settingsStartRe       = regexp.MustCompile(`^(\s*)Settings(?:\(\s*\))?\s*$`)
+  libraryStartRe        = regexp.MustCompile(`^(\s*)Library\(\s*'([^']+)'\s*\)\s*$`)
+  dllStartRe            = regexp.MustCompile(`^(\s*)DLL\(\s*(?:'([^']*)')?\s*\)\s*$`)
+  exeStartRe            = regexp.MustCompile(`^(\s*)Executable\(\s*(?:'([^']*)')?\s*\)\s*$`)
+  execStartRe           = regexp.MustCompile(`^(\s*)Exec\(\s*(?:'([^']*)')?\s*\)\s*$`)
+  aliasStartRe          = regexp.MustCompile(`^(\s*)Alias\(\s*'([^']+)'\s*\)\s*$`)
+  assignStrRe           = regexp.MustCompile(`^\s*\.([A-Za-z0-9_]+)\s*=\s*'([^']*)'\s*$`)
+  assignBoolRe          = regexp.MustCompile(`^\s*\.([A-Za-z0-9_]+)\s*=\s*(true|false)\s*$`)
+  assignIntRe           = regexp.MustCompile(`^(\s*)\.([A-Za-z0-9_]+)\s*=\s*[0-9]+\s*$`)
+  assignArrRe           = regexp.MustCompile(`^(\s*)\.([A-Za-z0-9_]+)\s*=\s*(\{.*)?$`)
   quotedItemRe          = regexp.MustCompile(`'([^']*)'`)
   volatileMacroRe       = regexp.MustCompile(`\b(?:__DATE__|__TIME__|MUSE_APP_BUILD_NUMBER|CMAKE_BUILD_NUMBER)\b`)
   nonLinkerBlockStartRe = regexp.MustCompile(`^\s*(?:VCXProject|VSSolution|Copy|CopyDir|RemoveDir|Test|CSAssembly|XCodeProject|TextFile|Unity)\s*\(`)
@@ -98,10 +111,13 @@ func main() {
   shardManifestOut := flag.String("shard-manifest-out", "", "optional path to write JSON manifest of .lib paths owned by this shard")
   autogenCacheExe := flag.String("autogen-cache-exe", "", "optional path to autogen-cache wrapper executable for cmake_autogen Exec nodes")
   phase3BFFOut := flag.String("phase3-bff", "", "optional path to write a minimal link-only BFF for Primary Phase 3 (skips already-run Execs)")
+  lreleaseCacheDir := flag.String("lrelease-cache-dir", "", "optional cache directory for precompiled .qm translation files")
+  lreleaseVersion := flag.String("lrelease-version", "", "version/hash string for lrelease cache key invalidation")
+  lreleasePendingOut := flag.String("lrelease-pending-out", "", "optional path to write JSON manifest of cache-missed .qm targets to store after build")
   flag.Parse()
 
   if flag.NArg() != 1 {
-    fmt.Fprintf(os.Stderr, "usage: %s [-msvc-extra-files file] [-stats-out file] [-worker-connection-limit N] [-decouple-compile-libs] [-shard-count K] [-shard-index S] [-shard-weights w1,w2,...] [-shard-manifest-out file] [-autogen-cache-exe path] [-phase3-bff file] <path-to-fbuild.bff>\n", os.Args[0])
+    fmt.Fprintf(os.Stderr, "usage: %s [flags] <path-to-fbuild.bff>\n", os.Args[0])
     os.Exit(2)
   }
 
@@ -119,6 +135,8 @@ func main() {
     shardWeights:          weights,
     autogenCacheExe:       strings.TrimSpace(*autogenCacheExe),
     emitPhase3BFF:         strings.TrimSpace(*phase3BFFOut) != "",
+    lreleaseCacheDir:      strings.TrimSpace(*lreleaseCacheDir),
+    lreleaseVersion:       strings.TrimSpace(*lreleaseVersion),
   }
   if *extraFilesPath != "" {
     extras, err := readLinesFile(*extraFilesPath)
@@ -150,6 +168,18 @@ func main() {
   if *phase3BFFOut != "" && res.phase3BFFContent != "" {
     if err := os.WriteFile(*phase3BFFOut, []byte(res.phase3BFFContent), 0644); err != nil {
       fmt.Fprintf(os.Stderr, "fbuild-unity-order: write %s: %v\n", *phase3BFFOut, err)
+      os.Exit(1)
+    }
+  }
+
+  if *lreleasePendingOut != "" {
+    pendingBytes, err := json.MarshalIndent(res.lreleasePending, "", "  ")
+    if err != nil {
+      fmt.Fprintf(os.Stderr, "fbuild-unity-order: marshal lrelease pending: %v\n", err)
+      os.Exit(1)
+    }
+    if err := os.WriteFile(*lreleasePendingOut, pendingBytes, 0644); err != nil {
+      fmt.Fprintf(os.Stderr, "fbuild-unity-order: write %s: %v\n", *lreleasePendingOut, err)
       os.Exit(1)
     }
   }
@@ -186,7 +216,7 @@ func main() {
   }
 
   fmt.Printf(
-    "fbuild-unity-order: materialized %d unity files (%d written, %d volatile isolated) across %d ObjectList blocks; fixed %d ObjectNode refs; updated %d MSVC compilers; emitted %d compile-deps, %d export-codegen, %d export-deps aliases and decoupled %d compile lib deps (%d in Exec); wrapped %d autogen Execs; shard=%d/%d (%d libs, %d stubbed, %d phase3 link targets); totals=%d objects, %d libs\n",
+    "fbuild-unity-order: materialized %d unity files (%d written, %d volatile isolated) across %d ObjectList blocks; fixed %d ObjectNode refs; updated %d MSVC compilers; emitted %d compile-deps, %d export-codegen, %d export-deps aliases and decoupled %d compile lib deps (%d in Exec); wrapped %d autogen Execs; lrelease cache %d hits / %d misses; shard=%d/%d (%d libs, %d stubbed, %d phase3 link targets); totals=%d objects, %d libs\n",
     res.unityCount,
     res.writtenFiles,
     res.isolatedVolatile,
@@ -199,6 +229,8 @@ func main() {
     res.decoupledDeps,
     res.decoupledExecs,
     res.wrappedAutogenExecs,
+    res.lreleaseHits,
+    res.lreleaseMisses,
     opts.shardIndex,
     opts.shardCount,
     len(res.shardLibs),
@@ -374,6 +406,9 @@ func rewriteBFFWithOptions(content string, bffDir string, opts rewriteOptions) (
   decoupledDeps := 0
   decoupledExecs := 0
   wrappedAutogenExecs := 0
+  lreleaseHits := 0
+  lreleaseMisses := 0
+  var lreleasePendingList []lreleasePending
   totalLibraries := 0
   stubbedRemoteLibs := 0
 
@@ -503,6 +538,22 @@ func rewriteBFFWithOptions(content string, bffDir string, opts rewriteOptions) (
           wrappedAutogenExecs++
         }
       }
+      if opts.lreleaseCacheDir != "" {
+        replaced, hit, pending, lrErr := tryCacheLreleaseExec(rewritten, execName, em[1], bffDir, opts.lreleaseCacheDir, opts.lreleaseVersion)
+        if lrErr != nil {
+          return rewriteResult{}, lrErr
+        }
+        if hit {
+          lreleaseHits++
+          output = append(output, replaced...)
+          i = blockEnd + 1
+          continue
+        }
+        if pending != nil {
+          lreleaseMisses++
+          lreleasePendingList = append(lreleasePendingList, *pending)
+        }
+      }
       output = append(output, rewritten...)
       i = blockEnd + 1
       continue
@@ -609,6 +660,9 @@ func rewriteBFFWithOptions(content string, bffDir string, opts rewriteOptions) (
     decoupledExecs:       decoupledExecs,
     wrappedAutogenExecs:  wrappedAutogenExecs,
     isolatedVolatile:     isolatedVolatile,
+    lreleaseHits:         lreleaseHits,
+    lreleaseMisses:       lreleaseMisses,
+    lreleasePending:      lreleasePendingList,
     totalObjects:         len(objOwner),
     totalLibraries:       totalLibraries,
     shardLibs:            plan.ownLibs,
@@ -1630,12 +1684,9 @@ func buildShardPlan(
 
   loads := make([]float64, shardCount)
   if nonLibObjCount > 0 {
-    // Account for Primary's non-Library objects plus lrelease/codegen overhead.
-    extraExecs := 0
-    if nonLibObjCount > 20 {
-      extraExecs = nonLibObjCount + 60
-    }
-    loads[0] = float64(2*nonLibObjCount + extraExecs)
+    // Non-Library OBJECT targets are mostly tiny Qt QML *_init / *_resources_*
+    // wrappers (~0.16s CPU each vs ~0.6s for full unity library objects).
+    loads[0] = float64(nonLibObjCount)
   }
 
   ownerShard := make(map[string]int, len(libOrder))
@@ -2565,5 +2616,89 @@ func rewriteLinkerBlockForPhase3(
   }
   return out, nil
 }
+
+// tryCacheLreleaseExec checks whether an Exec block compiles a single .ts
+// translation file into a .qm output. On a cache hit it materializes the cached
+// .qm file directly onto disk and replaces the Exec with an Alias (or omits an
+// unnamed Exec) so FASTBuild spawns zero lrelease processes. On a cache miss it
+// leaves the Exec intact and returns a pending entry to save after FBuild runs.
+func tryCacheLreleaseExec(
+  blockLines []string,
+  execName string,
+  indent string,
+  bffDir string,
+  cacheDir string,
+  lreleaseVersion string,
+) ([]string, bool, *lreleasePending, error) {
+  execOut := parseStringPropFromBlock(blockLines, "ExecOutput")
+  if execOut == "" || !strings.HasSuffix(strings.ToLower(execOut), ".qm") {
+    return blockLines, false, nil, nil
+  }
+
+  inputs, err := parseArrayPropFromBlock(blockLines, "ExecInput")
+  if err != nil {
+    return blockLines, false, nil, nil
+  }
+  if len(inputs) == 0 {
+    if single := parseStringPropFromBlock(blockLines, "ExecInput"); single != "" {
+      inputs = []string{single}
+    }
+  }
+
+  var tsInputs []string
+  for _, inp := range inputs {
+    if strings.HasSuffix(strings.ToLower(inp), ".ts") {
+      tsInputs = append(tsInputs, inp)
+    }
+  }
+  if len(tsInputs) != 1 {
+    return blockLines, false, nil, nil
+  }
+
+  tsDisk := tsInputs[0]
+  if !filepath.IsAbs(tsDisk) && !isWindowsAbs(tsDisk) {
+    tsDisk = filepath.Join(bffDir, tsDisk)
+  }
+  tsBytes, err := os.ReadFile(tsDisk)
+  if err != nil {
+    return blockLines, false, nil, nil
+  }
+
+  qmDisk := execOut
+  if !filepath.IsAbs(qmDisk) && !isWindowsAbs(qmDisk) {
+    qmDisk = filepath.Join(bffDir, qmDisk)
+  }
+
+  h := sha256.New()
+  h.Write([]byte("lrelease-v1\n"))
+  h.Write([]byte(lreleaseVersion))
+  h.Write([]byte("\n"))
+  h.Write(tsBytes)
+  key := hex.EncodeToString(h.Sum(nil))[:32]
+
+  cachedPath := filepath.Join(cacheDir, key+".qm")
+  if cachedBytes, readErr := os.ReadFile(cachedPath); readErr == nil && len(cachedBytes) > 0 {
+    if err := os.MkdirAll(filepath.Dir(qmDisk), 0755); err != nil {
+      return nil, false, nil, fmt.Errorf("mkdir for cached qm %s: %w", qmDisk, err)
+    }
+    existing, exErr := os.ReadFile(qmDisk)
+    if exErr != nil || !bytes.Equal(existing, cachedBytes) {
+      if err := os.WriteFile(qmDisk, cachedBytes, 0644); err != nil {
+        return nil, false, nil, fmt.Errorf("write cached qm %s: %w", qmDisk, err)
+      }
+    }
+    if execName != "" {
+      return formatAliasBlock(indent, execName, []string{execOut}), true, nil, nil
+    }
+    return nil, true, nil, nil
+  }
+
+  return blockLines, false, &lreleasePending{
+    TS:  tsDisk,
+    QM:  qmDisk,
+    Key: key,
+  }, nil
+}
+
 
 

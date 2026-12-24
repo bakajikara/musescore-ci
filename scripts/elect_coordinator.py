@@ -79,32 +79,17 @@ def _load_benchmark_corpus() -> list[tuple[str, bytes]]:
     return corpus
 
 
-def _bench_worker(duration_sec: float) -> float:
-    """Run compiler-like C parsing and hashing workload for duration_sec and return MB processed."""
-    corpus = _load_benchmark_corpus()
-    if not corpus:
-        return 0.0
-
-    # Warm up imports on two files before timing to avoid multi-second pre-bench overhead.
-    valid_corpus: list[tuple[str, bytes]] = []
-    for text, raw in corpus[:2]:
-        try:
-            ast.parse(text)
-            valid_corpus.append((text, raw))
-        except SyntaxError:
-            continue
-    for text, raw in corpus[2:]:
-        valid_corpus.append((text, raw))
-
-    if not valid_corpus:
+def _bench_worker(duration_sec: float, corpus_bytes: list[bytes]) -> float:
+    """Run GIL-releasing zlib compression workload for duration_sec and return MB processed."""
+    if not corpus_bytes:
         return 0.0
 
     total_bytes = 0
     idx = 0
+    count = len(corpus_bytes)
     deadline = time.perf_counter() + duration_sec
     while time.perf_counter() < deadline:
-        text, raw = valid_corpus[idx % len(valid_corpus)]
-        ast.parse(text)
+        raw = corpus_bytes[idx % count]
         zlib.compress(raw, level=1)
         total_bytes += len(raw)
         idx += 1
@@ -112,15 +97,20 @@ def _bench_worker(duration_sec: float) -> float:
     return total_bytes / (1024.0 * 1024.0)
 
 
-def run_cpu_benchmark(duration_sec: float = 0.5, workers: int | None = None) -> float:
-    """Measure aggregate multi-core parsing+compression throughput in MB/s."""
+def run_cpu_benchmark(duration_sec: float = 0.25, workers: int | None = None) -> float:
+    """Measure aggregate multi-core compression throughput in MB/s without process spawn overhead."""
+    corpus = _load_benchmark_corpus()
+    corpus_bytes = [raw for _, raw in corpus if raw]
+    if not corpus_bytes:
+        return 0.0
+
     worker_count = workers if workers is not None else max(1, os.cpu_count() or 1)
     start = time.perf_counter()
     if worker_count == 1:
-        total_mb = _bench_worker(duration_sec)
+        total_mb = _bench_worker(duration_sec, corpus_bytes)
     else:
-        with concurrent.futures.ProcessPoolExecutor(max_workers=worker_count) as pool:
-            futures = [pool.submit(_bench_worker, duration_sec) for _ in range(worker_count)]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=worker_count) as pool:
+            futures = [pool.submit(_bench_worker, duration_sec, corpus_bytes) for _ in range(worker_count)]
             total_mb = sum(fut.result() for fut in futures)
     elapsed = max(0.001, time.perf_counter() - start)
     return round(total_mb / elapsed, 2)
@@ -392,7 +382,7 @@ def run_referee_election(
     state: ElectionState,
     coordinator_count: int = 1,
     strategy: str = "fastest",
-    collect_window_sec: float = 6.0,
+    collect_window_sec: float = 3.0,
     max_wait_sec: float = 25.0,
     ack_wait_sec: float = 12.0,
 ) -> dict[str, Any]:
@@ -412,7 +402,7 @@ def run_referee_election(
             since_first = now - first_peer_time
             if since_first >= collect_window_sec:
                 break
-            if len(scores) >= quorum and since_first >= 3.5:
+            if len(scores) >= quorum and since_first >= 1.5:
                 break
 
         _, peers = get_tailscale_peers(prefix)

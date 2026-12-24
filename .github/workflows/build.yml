@@ -79,6 +79,8 @@ env:
   META_CACHE_DIR: D:\a\.meta-cache
   QMLCACHE_DIR: D:\a\.meta-cache\qmlcache
   AUTOGEN_CACHE_DIR: D:\a\.meta-cache\autogen
+  LRELEASE_CACHE_DIR: D:\a\.meta-cache\lrelease
+  CMAKE_SKELETON_DIR: D:\a\.meta-cache\cmake-skeleton
   TOOLS_CACHE_DIR: D:\a\.meta-cache\tools
   FBUILD_CACHE_DIR: D:\a\.fbuild-cache
   FASTBUILD_TEMP_PATH: D:\a\.fbtmp
@@ -323,7 +325,7 @@ jobs:
           TOTAL_NODES: ${{ needs.prepare.outputs.total_nodes }}
           COORDINATOR_COUNT: ${{ needs.prepare.outputs.coordinator_count }}
           NODE_PREFIX: fbn-${{ github.run_id }}-${{ github.run_attempt }}-
-          ELECTION_BENCH_SECONDS: "0.5"
+          ELECTION_BENCH_SECONDS: "0.25"
         run: |
           set -euo pipefail
 
@@ -516,6 +518,7 @@ jobs:
           BRANCH_SLUG: ${{ needs.prepare.outputs.branch_slug }}
           SHORT_SHA: ${{ needs.prepare.outputs.short_sha }}
           QT_VERSION: ${{ needs.prepare.outputs.qt_version }}
+          IS_PRIMARY: ${{ steps.elect.outputs.is_primary }}
           DIST_ENABLED: ${{ needs.prepare.outputs.dist_enabled }}
           EXPECTED_WORKERS: ${{ needs.prepare.outputs.worker_count }}
           ASSIGNED_WORKER_HOSTS: ${{ steps.elect.outputs.assigned_worker_hosts }}
@@ -534,10 +537,13 @@ jobs:
           FBUILD_POSIX="$(cygpath -u "${FBUILD_CACHE_DIR}")"
           QMLCACHE_POSIX="$(cygpath -u "${QMLCACHE_DIR}")"
           AUTOGEN_POSIX="$(cygpath -u "${AUTOGEN_CACHE_DIR}")"
-          mkdir -p "$TOOLS_POSIX/bin" "$TOOLS_POSIX/fastbuild" "$FBUILD_POSIX" "$QMLCACHE_POSIX" "$AUTOGEN_POSIX" "$(cygpath -u "$FASTBUILD_TEMP_PATH")"
+          LRELEASE_POSIX="$(cygpath -u "${LRELEASE_CACHE_DIR}")"
+          SKELETON_POSIX="$(cygpath -u "${CMAKE_SKELETON_DIR}")"
+          mkdir -p "$TOOLS_POSIX/bin" "$TOOLS_POSIX/fastbuild" "$FBUILD_POSIX" "$QMLCACHE_POSIX" "$AUTOGEN_POSIX" "$LRELEASE_POSIX" "$SKELETON_POSIX" "$(cygpath -u "$FASTBUILD_TEMP_PATH")"
 
           cp ./_ci/scripts/resolve_msvc_extra_files.py "${RUNNER_TEMP}/resolve_msvc_extra_files.py"
           cp ./_ci/scripts/shard_sync.py "${RUNNER_TEMP}/shard_sync.py"
+          cp ./_ci/scripts/cmake_skeleton_cache.py "${RUNNER_TEMP}/cmake_skeleton_cache.py"
 
           TOOLS_HASH=$((
             find _ci/cmd -type f | LC_ALL=C sort | xargs sha256sum
@@ -794,6 +800,11 @@ jobs:
           if [ -f "${QT_BIN_POSIX}/uic.exe" ]; then
             UIC_HASH=$(sha256sum "${QT_BIN_POSIX}/uic.exe" | awk '{print $1}')
           fi
+          LRELEASE_HASH=""
+          if [ -f "${QT_BIN_POSIX}/lrelease.exe" ]; then
+            LRELEASE_HASH=$(sha256sum "${QT_BIN_POSIX}/lrelease.exe" | awk '{print $1}')
+          fi
+          LRELEASE_VERSION="${QT_VERSION}-${LRELEASE_HASH:0:12}"
 
           bash ./buildscripts/ci/tools/make_build_mode_env.sh -e workflow_dispatch -m devel
           BUILD_MODE=$(tr -d '\r\n' < ./build.artifacts/env/build_mode.env)
@@ -808,7 +819,7 @@ jobs:
             TOOLS_UPDATED="true"
           fi
 
-          if [ -f "./tools/translations/run_lupdate.sh" ]; then
+          if [ "$IS_PRIMARY" = "true" ] && [ -f "./tools/translations/run_lupdate.sh" ]; then
             PATH="${QT_BIN_POSIX}:${PATH}" bash ./tools/translations/run_lupdate.sh
           fi
 
@@ -831,6 +842,7 @@ jobs:
             echo "AUTOGEN_QT_ROOT=${QT_ROOT_WIN}"
             echo "AUTOGEN_MOC_HASH=${MOC_HASH}"
             echo "AUTOGEN_UIC_HASH=${UIC_HASH}"
+            echo "LRELEASE_VERSION=${LRELEASE_VERSION}"
             echo "FBUILD_COUNT_BEFORE=${FBUILD_BEFORE}"
             echo "TOOLS_UPDATED=${TOOLS_UPDATED}"
           } >> "$GITHUB_ENV"
@@ -846,6 +858,8 @@ jobs:
           SHARD_WEIGHTS: ${{ steps.elect.outputs.shard_weights }}
           PRIMARY_IP: ${{ steps.elect.outputs.primary_ip }}
           SECONDARY_JOB_NAMES: ${{ steps.elect.outputs.secondary_job_names }}
+          QT_VERSION: ${{ needs.prepare.outputs.qt_version }}
+          QT_MODULES_HASH: ${{ needs.prepare.outputs.qt_modules_hash }}
         run: |
           SET VC_TOOLS_COMPONENT=Microsoft.VisualStudio.Component.VC.Tools.x86.x64
           SET VSWHERE="C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
@@ -863,12 +877,38 @@ jobs:
           IF DEFINED LLD_LINK_PATH ECHO Linker: lld-link %LLD_LINK_PATH%
           IF NOT DEFINED LLD_LINK_PATH ECHO Linker: MSVC link.exe
 
-          cmake --version
+          SET CMAKE_VER=
+          FOR /f "usebackq tokens=3" %%v in (`cmake --version`) do IF NOT DEFINED CMAKE_VER SET CMAKE_VER=%%v
+          ECHO CMake: %CMAKE_VER%
           FBuild.exe -version
           ECHO Shard: %SHARD_INDEX%/%SHARD_COUNT% (primary=%IS_PRIMARY%, weights=%SHARD_WEIGHTS%)
           ECHO FASTBUILD_WORKERS: %FASTBUILD_WORKERS%
 
-          python3 "%RUNNER_TEMP%\resolve_msvc_extra_files.py" "%RUNNER_TEMP%\msvc-extra-files.txt" || exit /b 1
+          FOR /f "usebackq tokens=*" %%h in (`python3 "%RUNNER_TEMP%\cmake_skeleton_cache.py" --mode hash --repo-dir . --extra "qt=%QT_VERSION%" --extra "qtmod=%QT_MODULES_HASH%" --extra "vs=%VS_INSTALL_DIR%" --extra "linker=%LLD_LINK_PATH%" --extra "cmake=%CMAKE_VER%"`) do (
+            SET CMAKE_CONFIG_HASH=%%h
+          )
+          ECHO CMake config hash: %CMAKE_CONFIG_HASH%
+
+          SET SF_RESTORE_ARG=
+          IF "%IS_PRIMARY%"=="true" SET SF_RESTORE_ARG=--restore-soundfont
+
+          SET CMAKE_CACHE_HIT=false
+          python3 "%RUNNER_TEMP%\cmake_skeleton_cache.py" ^
+            --mode restore ^
+            --build-dir build.release ^
+            --cache-dir "%CMAKE_SKELETON_DIR%" ^
+            --hash "%CMAKE_CONFIG_HASH%" ^
+            --build-number "%BUILD_NUMBER%" ^
+            --revision "%MUSESCORE_REVISION%" ^
+            --msvc-extra "%RUNNER_TEMP%\msvc-extra-files.txt" ^
+            --soundfont-dir share\sound ^
+            %SF_RESTORE_ARG% && SET CMAKE_CACHE_HIT=true
+
+          IF NOT EXIST "%RUNNER_TEMP%\msvc-extra-files.txt" (
+            python3 "%RUNNER_TEMP%\resolve_msvc_extra_files.py" "%RUNNER_TEMP%\msvc-extra-files.txt" || exit /b 1
+          )
+
+          IF "%CMAKE_CACHE_HIT%"=="true" GOTO AFTER_CMAKE
 
           mkdir build.release
           cd build.release
@@ -904,11 +944,31 @@ jobs:
             -DCMAKE_FASTBUILD_USE_LIGHTCACHE=OFF ^
             -DCMAKE_FASTBUILD_DISABLE_OUTPUT_PRECHECK_EXEC=ON || exit /b 1
 
+          cd ..
+          IF "%IS_PRIMARY%"=="true" (
+            python3 "%RUNNER_TEMP%\cmake_skeleton_cache.py" ^
+              --mode save ^
+              --build-dir build.release ^
+              --cache-dir "%CMAKE_SKELETON_DIR%" ^
+              --hash "%CMAKE_CONFIG_HASH%" ^
+              --build-number "%BUILD_NUMBER%" ^
+              --revision "%MUSESCORE_REVISION%" ^
+              --msvc-extra "%RUNNER_TEMP%\msvc-extra-files.txt" ^
+              --soundfont-dir share\sound && ECHO true> "%RUNNER_TEMP%\cmake-skeleton-updated.flag"
+          )
+
+          :AFTER_CMAKE
+          cd build.release
+
+          SET LRELEASE_ARGS=
+          IF "%IS_PRIMARY%"=="true" SET LRELEASE_ARGS=-lrelease-cache-dir "%LRELEASE_CACHE_DIR%" -lrelease-version "%LRELEASE_VERSION%" -lrelease-pending-out "%RUNNER_TEMP%\lrelease-pending.json"
+
           "%RUNNER_TEMP%\fbuild-unity-order.exe" ^
             -msvc-extra-files "%RUNNER_TEMP%\msvc-extra-files.txt" ^
             -worker-connection-limit 32 ^
             -decouple-compile-libs ^
             -autogen-cache-exe "%RUNNER_TEMP%\autogen-cache.exe" ^
+            %LRELEASE_ARGS% ^
             -shard-count %SHARD_COUNT% ^
             -shard-index %SHARD_INDEX% ^
             -shard-weights "%SHARD_WEIGHTS%" ^
@@ -928,6 +988,7 @@ jobs:
             "%RUNNER_TEMP%\fbuild-progress.exe" -stats "%RUNNER_TEMP%\fbuild-stats.json" -strip-prefix "%CD%" -- FBuild.exe -config fbuild.bff -cache -summary all || exit /b 1
           )
           cmake --install . || exit /b 1
+          python3 "%RUNNER_TEMP%\cmake_skeleton_cache.py" --mode save-lrelease --pending-json "%RUNNER_TEMP%\lrelease-pending.json" --cache-dir "%LRELEASE_CACHE_DIR%" > "%RUNNER_TEMP%\lrelease-save.log" && type "%RUNNER_TEMP%\lrelease-save.log"
           GOTO BUILD_DONE
 
           :BUILD_PRIMARY
@@ -967,6 +1028,8 @@ jobs:
           )
 
           cmake --install . || (python3 "%RUNNER_TEMP%\shard_sync.py" --mode shutdown --port %FASTBUILD_PORT% & type "%SYNC_LOG%" & exit /b 1)
+
+          python3 "%RUNNER_TEMP%\cmake_skeleton_cache.py" --mode save-lrelease --pending-json "%RUNNER_TEMP%\lrelease-pending.json" --cache-dir "%LRELEASE_CACHE_DIR%" > "%RUNNER_TEMP%\lrelease-save.log" && type "%RUNNER_TEMP%\lrelease-save.log"
 
           ECHO === Primary Phase 4: Waiting briefly for secondary cache delta sync ===
           python3 "%RUNNER_TEMP%\shard_sync.py" --mode wait --done-file "%CACHE_DONE%" --timeout 90 || ECHO Warning: timed out waiting for secondary cache delta
@@ -1098,11 +1161,18 @@ jobs:
           META_POSIX="$(cygpath -u "$META_CACHE_DIR")"
           QMLCACHE_POSIX="$(cygpath -u "$QMLCACHE_DIR")"
           AUTOGEN_POSIX="$(cygpath -u "$AUTOGEN_CACHE_DIR")"
+          LRELEASE_POSIX="$(cygpath -u "$LRELEASE_CACHE_DIR")"
+          SKELETON_POSIX="$(cygpath -u "$CMAKE_SKELETON_DIR")"
           FBUILD_SIZE=$(du -sh "$FBUILD_POSIX" 2>/dev/null | awk '{print $1}' || echo "0")
           META_SIZE=$(du -sh "$META_POSIX" 2>/dev/null | awk '{print $1}' || echo "0")
           FBUILD_COUNT=$(find "$FBUILD_POSIX" -type f 2>/dev/null | wc -l | tr -d ' ')
           QMLCACHE_FILES=$(find "$QMLCACHE_POSIX" -name "*.meta.json" -type f 2>/dev/null | wc -l | tr -d ' ')
           AUTOGEN_FILES=$(find "$AUTOGEN_POSIX" -name "*.meta.json" -type f 2>/dev/null | wc -l | tr -d ' ')
+          LRELEASE_FILES=$(find "$LRELEASE_POSIX" -name "*.qm" -type f 2>/dev/null | wc -l | tr -d ' ')
+          SKELETON_PRESENT="false"
+          if [ -f "${SKELETON_POSIX}/skeleton.tar" ]; then
+            SKELETON_PRESENT="true"
+          fi
           FBUILD_BEFORE="${FBUILD_COUNT_BEFORE:-0}"
           FBUILD_DELTA=$((FBUILD_COUNT - FBUILD_BEFORE))
           echo "FASTBuild cache: ${FBUILD_COUNT} files (${FBUILD_SIZE}, delta=${FBUILD_DELTA})"
@@ -1124,14 +1194,26 @@ jobs:
             AUTOGEN_MISSES="1"
           fi
 
+          CMAKE_SKELETON_UPDATED="false"
+          if [ -f "${RUNNER_TEMP}/cmake-skeleton-updated.flag" ]; then
+            CMAKE_SKELETON_UPDATED="true"
+          fi
+          LRELEASE_SAVED="0"
+          if [ -f "${RUNNER_TEMP}/lrelease-save.log" ]; then
+            LRELEASE_SAVED=$(sed -nE 's/^LRELEASE_SAVED=([0-9]+).*/\1/p' "${RUNNER_TEMP}/lrelease-save.log" | tail -n 1 | tr -d '\r')
+            if [ -z "$LRELEASE_SAVED" ]; then
+              LRELEASE_SAVED="0"
+            fi
+          fi
+
           SAVE_META="false"
-          if [ "$QMLCACHE_FILES" -gt 0 ] || [ "$AUTOGEN_FILES" -gt 0 ]; then
-            if [ -z "$RESTORED_META" ] || [ "$QML_MISSES" -gt 0 ] || [ "$AUTOGEN_MISSES" -gt 0 ] || [ "${TOOLS_UPDATED:-false}" = "true" ]; then
+          if [ "$QMLCACHE_FILES" -gt 0 ] || [ "$AUTOGEN_FILES" -gt 0 ] || [ "$LRELEASE_FILES" -gt 0 ] || [ "$SKELETON_PRESENT" = "true" ]; then
+            if [ -z "$RESTORED_META" ] || [ "$QML_MISSES" -gt 0 ] || [ "$AUTOGEN_MISSES" -gt 0 ] || [ "${TOOLS_UPDATED:-false}" = "true" ] || [ "$CMAKE_SKELETON_UPDATED" = "true" ] || [ "$LRELEASE_SAVED" -gt 0 ]; then
               SAVE_META="true"
             fi
           fi
 
-          echo "Cache save decisions: save_fbuild=${SAVE_FBUILD}, save_meta=${SAVE_META} (qml_misses=${QML_MISSES}, autogen_misses=${AUTOGEN_MISSES}, tools_updated=${TOOLS_UPDATED:-false})"
+          echo "Cache save decisions: save_fbuild=${SAVE_FBUILD}, save_meta=${SAVE_META} (qml_misses=${QML_MISSES}, autogen_misses=${AUTOGEN_MISSES}, tools_updated=${TOOLS_UPDATED:-false}, skeleton_updated=${CMAKE_SKELETON_UPDATED}, lrelease_saved=${LRELEASE_SAVED})"
 
           {
             echo "### Build Summary"
@@ -1142,6 +1224,8 @@ jobs:
             echo "- Meta cache (${META_SIZE}): restored \`${RESTORED_META:-none}\`, save: \`${SAVE_META}\`"
             echo "  - ${QML_STATS}"
             echo "  - ${AUTOGEN_STATS}"
+            echo "  - CMake skeleton: present=\`${SKELETON_PRESENT}\`, updated=\`${CMAKE_SKELETON_UPDATED}\`"
+            echo "  - lrelease cache: \`${LRELEASE_FILES}\` entries (newly saved: \`${LRELEASE_SAVED}\`)"
           } >> "$GITHUB_STEP_SUMMARY"
 
           {
@@ -1157,7 +1241,7 @@ jobs:
           path: ${{ env.FBUILD_CACHE_DIR }}
           key: fbuild-win-qt${{ needs.prepare.outputs.qt_version }}-std-${{ needs.prepare.outputs.branch_slug }}-${{ needs.prepare.outputs.short_sha }}-${{ steps.prepare-save.outputs.TS }}
 
-      - name: Save meta cache (qmlcache, autogen, tools)
+      - name: Save meta cache (qmlcache, autogen, lrelease, skeleton, tools)
         if: always() && steps.elect.outputs.is_primary == 'true' && steps.prepare-save.outputs.save_meta == 'true'
         uses: actions/cache/save@v6
         with:

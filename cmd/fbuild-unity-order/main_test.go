@@ -1143,5 +1143,84 @@ func TestRewriteBFFEmitsPhase3LinkOnlyBFF(t *testing.T) {
   }
 }
 
+func TestRewriteBFFCachesLreleaseExecs(t *testing.T) {
+  tmpDir := t.TempDir()
+  cacheDir := filepath.Join(tmpDir, "lrelease-cache")
+  if err := os.MkdirAll(cacheDir, 0755); err != nil {
+    t.Fatal(err)
+  }
+
+  tsA := filepath.Join(tmpDir, "a.ts")
+  tsB := filepath.Join(tmpDir, "b.ts")
+  qmA := filepath.Join(tmpDir, "out", "a.qm")
+  qmB := filepath.Join(tmpDir, "out", "b.qm")
+  if err := os.WriteFile(tsA, []byte("<TS>a</TS>"), 0644); err != nil {
+    t.Fatal(err)
+  }
+  if err := os.WriteFile(tsB, []byte("<TS>b</TS>"), 0644); err != nil {
+    t.Fatal(err)
+  }
+
+  input := strings.Join([]string{
+    "  Exec( 'qm_a' )",
+    "  {",
+    "    .ExecExecutable = 'lrelease.exe'",
+    "    .ExecInput = { '" + filepath.ToSlash(tsA) + "' }",
+    "    .ExecOutput = '" + filepath.ToSlash(qmA) + "'",
+    "  }",
+    "  Exec()",
+    "  {",
+    "    .ExecExecutable = 'lrelease.exe'",
+    "    .ExecInput = { '" + filepath.ToSlash(tsB) + "' }",
+    "    .ExecOutput = '" + filepath.ToSlash(qmB) + "'",
+    "  }",
+    "",
+  }, "\n")
+
+  opts := rewriteOptions{
+    lreleaseCacheDir: cacheDir,
+    lreleaseVersion:  "qt-6.11.2",
+  }
+
+  // First pass: both miss and produce pending entries.
+  res1, err := rewriteBFFWithOptions(input, tmpDir, opts)
+  if err != nil {
+    t.Fatalf("pass 1 failed: %v", err)
+  }
+  if res1.lreleaseHits != 0 || res1.lreleaseMisses != 2 || len(res1.lreleasePending) != 2 {
+    t.Fatalf("expected 0 hits / 2 misses, got hits=%d misses=%d pending=%d", res1.lreleaseHits, res1.lreleaseMisses, len(res1.lreleasePending))
+  }
+
+  // Populate cache as post-build step would.
+  for _, p := range res1.lreleasePending {
+    if err := os.WriteFile(filepath.Join(cacheDir, p.Key+".qm"), []byte("QM:"+filepath.Base(p.QM)), 0644); err != nil {
+      t.Fatal(err)
+    }
+  }
+
+  // Second pass: both hit, materialize .qm files, replace named Exec with Alias, omit unnamed Exec.
+  res2, err := rewriteBFFWithOptions(input, tmpDir, opts)
+  if err != nil {
+    t.Fatalf("pass 2 failed: %v", err)
+  }
+  if res2.lreleaseHits != 2 || res2.lreleaseMisses != 0 {
+    t.Fatalf("expected 2 hits / 0 misses, got hits=%d misses=%d", res2.lreleaseHits, res2.lreleaseMisses)
+  }
+  if strings.Contains(res2.bffContent, "Exec(") {
+    t.Fatalf("expected cached lrelease Exec blocks to be eliminated:\n%s", res2.bffContent)
+  }
+  if !strings.Contains(res2.bffContent, "Alias( 'qm_a' )") {
+    t.Fatalf("expected named Exec to become Alias('qm_a'):\n%s", res2.bffContent)
+  }
+  gotA, err := os.ReadFile(qmA)
+  if err != nil || string(gotA) != "QM:a.qm" {
+    t.Fatalf("expected materialized qmA, got %q err=%v", string(gotA), err)
+  }
+  gotB, err := os.ReadFile(qmB)
+  if err != nil || string(gotB) != "QM:b.qm" {
+    t.Fatalf("expected materialized qmB, got %q err=%v", string(gotB), err)
+  }
+}
+
 
 
