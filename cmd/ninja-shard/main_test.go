@@ -1,33 +1,41 @@
 package main
 
 import (
+  "os"
+  "path/filepath"
   "reflect"
   "strings"
   "testing"
 )
 
-func TestFilterObjectTargetsExcludesNonCompileAndQmlRcc(t *testing.T) {
+func TestExtractShardableObjectsExcludesQmlDepsAndUnityQmlCache(t *testing.T) {
+  tmp := t.TempDir()
+  unityPath := filepath.Join(tmp, "Unity", "unity_1_cxx.cxx")
+  if err := os.MkdirAll(filepath.Dir(unityPath), 0o755); err != nil {
+    t.Fatalf("mkdir unity dir: %v", err)
+  }
+  unityContent := "#include \"D:/build/.rcc/qmlcache/custom_module_Button_qml.cpp\"\n"
+  if err := os.WriteFile(unityPath, []byte(unityContent), 0o644); err != nil {
+    t.Fatalf("write unity file: %v", err)
+  }
+
   sample := strings.Join([]string{
-    "src/engraving/CMakeFiles/engraving.dir/Unity/unity_0_cxx.cxx.obj: CXX_COMPILER__engraving_RelWithDebInfo",
-    "src/engraving/CMakeFiles/engraving.dir/Unity/unity_1_cxx.cxx.obj: CXX_COMPILER__engraving_RelWithDebInfo",
-    "thirdparty/zlib/CMakeFiles/z.dir/adler32.c.obj: C_COMPILER__z_RelWithDebInfo",
-    "src/app/CMakeFiles/app.dir/.rcc/qmlcache/app_Main_qml.cpp.obj: CXX_COMPILER__app_RelWithDebInfo",
-    "src/appshell/qml/MuseScore/AppShell/CMakeFiles/appshell_qml.dir/.qt/rcc/qrc_qmake_MuseScore_AppShell.cpp.obj: CXX_COMPILER__appshell_qml_RelWithDebInfo",
-    "muse/framework/ui/qml/Muse/Ui/CMakeFiles/muse_ui_qml.dir/Unity/unity_0_cxx.cxx.obj: CXX_COMPILER__muse_ui_qml_RelWithDebInfo",
-    "muse/framework/testflow/qml/Muse/Testflow/CMakeFiles/muse_testflow_qmlplugin.dir/plugin.cpp.obj: CXX_COMPILER__muse_testflow_qmlplugin_RelWithDebInfo",
-    "src/engraving/engraving.lib: CXX_STATIC_LIBRARY_LINKER__engraving_RelWithDebInfo",
-    "src/app/musescore.exe: CXX_EXECUTABLE_LINKER__musescore_RelWithDebInfo",
-    "all: phony",
+    "build src/engraving/CMakeFiles/engraving.dir/Unity/unity_0_cxx.cxx.obj: CXX_COMPILER__engraving_RelWithDebInfo ../src/engraving/a.cpp",
+    "build thirdparty/zlib/CMakeFiles/z.dir/adler32.c.obj: C_COMPILER__z_RelWithDebInfo ../thirdparty/zlib/adler32.c",
+    "build src/app/CMakeFiles/app.dir/.rcc/qmlcache/app_Main_qml.cpp.obj: CXX_COMPILER__app_RelWithDebInfo src/app/.rcc/qmlcache/app_Main_qml.cpp",
+    "build src/custom/CMakeFiles/custom_mod.dir/widget.cpp.obj: CXX_COMPILER__custom_mod_RelWithDebInfo ../src/custom/widget.cpp | src/custom/.rcc/qmlcache/widget_qml.cpp",
+    "build src/custom/CMakeFiles/custom_mod.dir/Unity/unity_1_cxx.cxx.obj: CXX_COMPILER__custom_mod_RelWithDebInfo " + escapeNinjaTarget(unityPath),
+    "build muse/framework/uicomponents/api/CMakeFiles/muse_uicomponents_qmlapi.dir/Unity/unity_0_cxx.cxx.obj: CXX_COMPILER__muse_uicomponents_qmlapi_RelWithDebInfo ../src/api.cpp",
+    "build src/engraving/engraving.lib: CXX_STATIC_LIBRARY_LINKER__engraving_RelWithDebInfo src/engraving/CMakeFiles/engraving.dir/Unity/unity_0_cxx.cxx.obj",
   }, "\n")
 
-  got, excludedQml := filterObjectTargets([]byte(sample))
+  got, excludedQml := extractShardableObjects([]byte(sample))
   if excludedQml != 4 {
-    t.Fatalf("expected 4 excluded qml/rcc targets, got %d", excludedQml)
+    t.Fatalf("expected 4 excluded qml/rcc targets, got %d (kept: %v)", excludedQml, got)
   }
 
   want := []string{
     "src/engraving/CMakeFiles/engraving.dir/Unity/unity_0_cxx.cxx.obj",
-    "src/engraving/CMakeFiles/engraving.dir/Unity/unity_1_cxx.cxx.obj",
     "thirdparty/zlib/CMakeFiles/z.dir/adler32.c.obj",
   }
   if !reflect.DeepEqual(got, want) {

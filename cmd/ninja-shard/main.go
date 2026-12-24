@@ -1,7 +1,6 @@
 package main
 
 import (
-  "bufio"
   "bytes"
   "errors"
   "fmt"
@@ -71,13 +70,13 @@ func executeShard(cfg shardConfig, args []string) int {
     return 0
   }
 
-  rawTargets, err := queryNinjaTargets(cfg.realNinja)
+  buildNinjaBytes, err := os.ReadFile("build.ninja")
   if err != nil {
-    fmt.Fprintf(os.Stderr, "ninja-shard: failed to list targets: %v\n", err)
+    fmt.Fprintf(os.Stderr, "ninja-shard: failed to read build.ninja: %v\n", err)
     return 1
   }
 
-  allObjs, excludedQml := filterObjectTargets(rawTargets)
+  allObjs, excludedQml := extractShardableObjects(buildNinjaBytes)
   if len(allObjs) == 0 {
     return runCmd(cfg.realNinja, args)
   }
@@ -85,12 +84,6 @@ func executeShard(cfg shardConfig, args []string) int {
   selected := selectShardTargets(allObjs, cfg.shardIndex, cfg.shardCount)
   if len(selected) == 0 {
     return 0
-  }
-
-  buildNinjaBytes, err := os.ReadFile("build.ninja")
-  if err != nil {
-    fmt.Fprintf(os.Stderr, "ninja-shard: failed to read build.ninja: %v\n", err)
-    return 1
   }
 
   shardContent, rewrittenLibs := buildBarrierFreeShardNinja(buildNinjaBytes, selected)
@@ -155,52 +148,81 @@ func isInstallInvocation(args []string) bool {
   return false
 }
 
-func queryNinjaTargets(realNinja string) ([]byte, error) {
-  cmd := exec.Command(realNinja, "-t", "targets", "all")
-  var stdout bytes.Buffer
-  var stderr bytes.Buffer
-  cmd.Stdout = &stdout
-  cmd.Stderr = &stderr
-  if err := cmd.Run(); err != nil {
-    return nil, fmt.Errorf("%w: %s", err, strings.TrimSpace(stderr.String()))
-  }
-  return stdout.Bytes(), nil
-}
-
-func filterObjectTargets(raw []byte) ([]string, int) {
+func extractShardableObjects(buildNinja []byte) ([]string, int) {
+  statements := splitNinjaStatements(string(buildNinja))
   var targets []string
   excludedQml := 0
 
-  scanner := bufio.NewScanner(bytes.NewReader(raw))
-  buf := make([]byte, 0, 64*1024)
-  scanner.Buffer(buf, 1024*1024)
-
-  for scanner.Scan() {
-    line := strings.TrimSpace(scanner.Text())
-    if line == "" {
+  for _, stmt := range statements {
+    if !strings.HasPrefix(stmt.logical, "build ") {
       continue
     }
-    colonIdx := strings.LastIndex(line, ":")
-    if colonIdx <= 0 {
+    edge, ok := parseNinjaBuildEdge(stmt.logical)
+    if !ok || !isCompileRule(edge.rule) {
       continue
     }
 
-    target := strings.TrimSpace(line[:colonIdx])
-    rule := strings.TrimSpace(line[colonIdx+1:])
-    if !isCompileRule(rule) {
-      continue
+    edgeDependsOnQmlCache := edgeHasQmlCacheDep(edge)
+    for _, out := range edge.outputs {
+      if edgeDependsOnQmlCache || isExcludedQmlOrRccTarget(out) {
+        excludedQml++
+        continue
+      }
+      targets = append(targets, out)
     }
-
-    if isExcludedQmlOrRccTarget(target) {
-      excludedQml++
-      continue
-    }
-
-    targets = append(targets, target)
   }
 
   sort.Strings(targets)
   return targets, excludedQml
+}
+
+func edgeHasQmlCacheDep(edge ninjaEdge) bool {
+  for _, tok := range edge.inputs {
+    if isQmlCacheArtifact(tok) || unitySourceReferencesQmlCache(tok) {
+      return true
+    }
+  }
+  for _, tok := range edge.implicitI {
+    if isQmlCacheArtifact(tok) {
+      return true
+    }
+  }
+  for _, tok := range edge.orderOnly {
+    if isQmlCacheArtifact(tok) {
+      return true
+    }
+  }
+  return false
+}
+
+func unitySourceReferencesQmlCache(token string) bool {
+  lower := strings.ToLower(strings.ReplaceAll(token, "\\", "/"))
+  if !strings.Contains(lower, "/unity/") {
+    return false
+  }
+  path := unescapeNinjaToken(token)
+  data, err := os.ReadFile(path)
+  if err != nil {
+    return false
+  }
+  return strings.Contains(strings.ToLower(string(data)), "qmlcache")
+}
+
+func unescapeNinjaToken(token string) string {
+  if !strings.Contains(token, "$") {
+    return token
+  }
+  var b strings.Builder
+  b.Grow(len(token))
+  for i := 0; i < len(token); i++ {
+    if token[i] == '$' && i+1 < len(token) {
+      i++
+      b.WriteByte(token[i])
+      continue
+    }
+    b.WriteByte(token[i])
+  }
+  return b.String()
 }
 
 func isExcludedQmlOrRccTarget(target string) bool {
@@ -208,6 +230,7 @@ func isExcludedQmlOrRccTarget(target string) bool {
   return strings.Contains(lower, "qmlcache") ||
     strings.Contains(lower, "_qml.dir/") ||
     strings.Contains(lower, "_qmlplugin.dir/") ||
+    strings.Contains(lower, "_qmlapi.dir/") ||
     strings.Contains(lower, "/.qt/rcc/") ||
     strings.Contains(lower, "/.rcc/")
 }
@@ -394,6 +417,7 @@ func isExecutableLinkerRule(rule string) bool {
 
 func rewriteNonLinkerEdge(edge ninjaEdge, libAlias map[string]string) (string, bool) {
   changed := false
+  stripQml := !isCompileRule(edge.rule)
   mapList := func(tokens []string, allowRewrite bool) []string {
     if !allowRewrite {
       return tokens
@@ -401,7 +425,7 @@ func rewriteNonLinkerEdge(edge ninjaEdge, libAlias map[string]string) (string, b
     seen := make(map[string]struct{}, len(tokens))
     var res []string
     for _, tok := range tokens {
-      if isQmlCacheArtifact(tok) {
+      if stripQml && isQmlCacheArtifact(tok) {
         changed = true
         continue
       }
