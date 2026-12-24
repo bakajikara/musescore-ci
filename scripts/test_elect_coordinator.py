@@ -89,6 +89,65 @@ class TestElectCoordinator(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_assign_cluster_roles_fastest_and_mid_strategies(self) -> None:
+        entries = [
+            {"node": 1, "ip": "100.0.0.1", "score": 18.2, "cpu": "Zen5"},
+            {"node": 2, "ip": "100.0.0.2", "score": 13.0, "cpu": "Zen4-A"},
+            {"node": 3, "ip": "100.0.0.3", "score": 12.8, "cpu": "Zen4-B"},
+            {"node": 4, "ip": "100.0.0.4", "score": 10.1, "cpu": "Xeon-A"},
+            {"node": 5, "ip": "100.0.0.5", "score": 9.8, "cpu": "Xeon-B"},
+            {"node": 6, "ip": "100.0.0.6", "score": 9.5, "cpu": "Xeon-C"},
+            {"node": 7, "ip": "100.0.0.7", "score": 9.0, "cpu": "EPYC-A"},
+            {"node": 8, "ip": "100.0.0.8", "score": 8.5, "cpu": "EPYC-B"},
+            {"node": 9, "ip": "100.0.0.9", "score": 4.0, "cpu": "Throttled"},
+        ]
+
+        fastest = elect_coordinator.assign_cluster_roles(entries, coordinator_count=3, strategy="fastest")
+        self.assertEqual(fastest["strategy"], "fastest")
+        self.assertEqual([c["node"] for c in fastest["coordinators"]], [1, 2, 3])
+        all_workers_fastest = [w for c in fastest["coordinators"] for w in c["worker_nodes"]]
+        self.assertEqual(len(all_workers_fastest), 6)
+        self.assertEqual(len(set(all_workers_fastest)), 6)
+        self.assertTrue(set(all_workers_fastest).isdisjoint({1, 2, 3}))
+
+        # In mid strategy, top 3 fastest nodes (1, 2, 3) go to Workers and ranks 4..6 become Coordinators.
+        mid = elect_coordinator.assign_cluster_roles(entries, coordinator_count=3, strategy="mid")
+        self.assertEqual(mid["strategy"], "mid")
+        self.assertEqual([c["node"] for c in mid["coordinators"]], [4, 5, 6])
+        all_workers_mid = [w for c in mid["coordinators"] for w in c["worker_nodes"]]
+        self.assertEqual(set(all_workers_mid), {1, 2, 3, 7, 8, 9})
+
+        decision = {
+            "status": "decided",
+            "strategy": "fastest",
+            "coordinator_count": 3,
+            "leader_node": 1,
+            "leader_ip": "100.0.0.1",
+            "leader_score": 18.2,
+            "leader_cpu": "Zen5",
+            "coordinators": fastest["coordinators"],
+            "worker_to_shard": fastest["worker_to_shard"],
+            "participants": entries,
+        }
+        p_out = elect_coordinator.resolve_node_outputs(decision, 1, 20, "fbn-99-1-", 18.2)
+        self.assertEqual(p_out["role"], "coordinator")
+        self.assertEqual(p_out["is_primary"], "true")
+        self.assertEqual(p_out["shard_index"], "1")
+        self.assertEqual(p_out["shard_count"], "3")
+        self.assertEqual(p_out["shard_weights"], "18.20,13.00,12.80")
+        self.assertEqual(p_out["secondary_job_names"], "node (02/20),node (03/20)")
+
+        s2_out = elect_coordinator.resolve_node_outputs(decision, 2, 20, "fbn-99-1-", 13.0)
+        self.assertEqual(s2_out["role"], "coordinator")
+        self.assertEqual(s2_out["is_primary"], "false")
+        self.assertEqual(s2_out["shard_index"], "2")
+
+        w_node = fastest["coordinators"][1]["worker_nodes"][0]
+        w_out = elect_coordinator.resolve_node_outputs(decision, w_node, 20, "fbn-99-1-", 9.5)
+        self.assertEqual(w_out["role"], "worker")
+        self.assertEqual(w_out["assigned_coord_job_name"], "node (02/20)")
+
 
 if __name__ == "__main__":
     unittest.main()
+

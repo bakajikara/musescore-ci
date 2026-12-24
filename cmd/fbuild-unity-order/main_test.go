@@ -563,3 +563,269 @@ func TestRewriteBFFDecouplesCompileLibraryDeps(t *testing.T) {
     t.Fatalf("expected Executable('MuseScoreStudio') to preserve .Libraries:\n%s", exeBlock)
   }
 }
+
+func TestRewriteBFFExcludesPrivateQmlcacheAndRccFromDownstream(t *testing.T) {
+  tmpDir := t.TempDir()
+
+  input := strings.Join([]string{
+    "  Exec( 'cc_ui_meta' )",
+    "  {",
+    "    .ExecOutput = 'D:/b/muse_ui/muse_ui_metatypes.json'",
+    "  }",
+    "  Exec( 'cc_ui_qmlcache' )",
+    "  {",
+    "    .ExecOutput = 'D:/b/muse_ui/.rcc/qmlcache/Button_qml.cpp'",
+    "  }",
+    "  Exec( 'cc_ui_qrc' )",
+    "  {",
+    "    .ExecOutput = 'D:/b/muse_ui/.qt/rcc/qrc_muse_ui_resources.cpp'",
+    "  }",
+    "  Alias( 'muse_ui-custom-commands' )",
+    "  {",
+    "    .Targets = { 'cc_ui_meta', 'cc_ui_qmlcache', 'cc_ui_qrc' }",
+    "  }",
+    "  Alias( 'muse_ui-deps' )",
+    "  {",
+    "    .Targets = { 'muse_ui-custom-commands' }",
+    "  }",
+    "  ObjectList( 'muse_ui_objs' )",
+    "  {",
+    "    .PreBuildDependencies = { 'muse_ui-deps' }",
+    "    .CompilerOutputPath = 'D:/b/muse_ui'",
+    "    .CompilerInputFiles = { 'D:/src/ui.cpp' }",
+    "  }",
+    "  Library( 'muse_ui' )",
+    "  {",
+    "    .PreBuildDependencies = { 'muse_ui-deps' }",
+    "    .LibrarianAdditionalInputs = { 'muse_ui_objs' }",
+    "    .LibrarianOutput = 'D:/b/muse_ui/muse_ui.lib'",
+    "  }",
+    "  Exec( 'cc_only_qml' )",
+    "  {",
+    "    .ExecOutput = 'D:/b/leaf/.rcc/qmlcache/Leaf_qml.cpp'",
+    "  }",
+    "  Alias( 'leaf-custom-commands' )",
+    "  {",
+    "    .Targets = { 'cc_only_qml' }",
+    "  }",
+    "  Alias( 'leaf-deps' )",
+    "  {",
+    "    .Targets = { 'leaf-custom-commands' }",
+    "  }",
+    "  ObjectList( 'leaf_objs' )",
+    "  {",
+    "    .PreBuildDependencies = { 'leaf-deps' }",
+    "    .CompilerOutputPath = 'D:/b/leaf'",
+    "    .CompilerInputFiles = { 'D:/src/leaf.cpp' }",
+    "  }",
+    "  Library( 'leaf' )",
+    "  {",
+    "    .PreBuildDependencies = { 'leaf-deps' }",
+    "    .LibrarianAdditionalInputs = { 'leaf_objs' }",
+    "    .LibrarianOutput = 'D:/b/leaf/leaf.lib'",
+    "  }",
+    "  Alias( 'app-deps' )",
+    "  {",
+    "    .Targets = { 'muse_ui', 'leaf' }",
+    "  }",
+    "  ObjectList( 'app_objs' )",
+    "  {",
+    "    .PreBuildDependencies = { 'app-deps' }",
+    "    .CompilerOutputPath = 'D:/b/app'",
+    "    .CompilerInputFiles = { 'D:/src/main.cpp' }",
+    "  }",
+    "",
+  }, "\n")
+
+  res, err := rewriteBFFWithOptions(input, tmpDir, rewriteOptions{decoupleCompileLibs: true})
+  if err != nil {
+    t.Fatalf("rewriteBFFWithOptions failed: %v", err)
+  }
+
+  if res.exportCodegenAliases != 1 {
+    t.Fatalf("expected 1 export-codegen alias (muse_ui), got %d:\n%s", res.exportCodegenAliases, res.bffContent)
+  }
+  if res.exportDepsAliases != 1 {
+    t.Fatalf("expected 1 export-deps alias (muse_ui), got %d:\n%s", res.exportDepsAliases, res.bffContent)
+  }
+
+  // muse_ui's own ObjectList still waits on full muse_ui-deps (including qmlcachegen and rcc).
+  uiObjsStart := strings.Index(res.bffContent, "ObjectList( 'muse_ui_objs' )")
+  uiLibStart := strings.Index(res.bffContent, "Library( 'muse_ui' )")
+  if !strings.Contains(res.bffContent[uiObjsStart:uiLibStart], "'muse_ui-deps'") {
+    t.Fatalf("muse_ui_objs must retain full muse_ui-deps:\n%s", res.bffContent[uiObjsStart:uiLibStart])
+  }
+
+  // Downstream app-compile-deps only pulls muse_ui-export-deps/muse_ui-export-codegen,
+  // and pulls nothing from leaf (whose custom commands were purely private qmlcachegen).
+  appCompileStart := strings.Index(res.bffContent, "Alias( 'app-compile-deps' )")
+  appObjsStart := strings.Index(res.bffContent, "ObjectList( 'app_objs' )")
+  if appCompileStart < 0 || appCompileStart >= appObjsStart {
+    t.Fatalf("missing app-compile-deps before app_objs:\n%s", res.bffContent)
+  }
+  appCompileBlock := res.bffContent[appCompileStart:appObjsStart]
+  if !strings.Contains(appCompileBlock, "'muse_ui-export-deps'") {
+    t.Fatalf("expected muse_ui-export-deps in app-compile-deps:\n%s", appCompileBlock)
+  }
+  if strings.Contains(appCompileBlock, "muse_ui-custom-commands") || strings.Contains(appCompileBlock, "leaf") {
+    t.Fatalf("app-compile-deps must not include private qmlcache/rcc aliases:\n%s", appCompileBlock)
+  }
+
+  // Verify muse_ui-export-codegen contains only cc_ui_meta.
+  expCodegenStart := strings.Index(res.bffContent, "Alias( 'muse_ui-export-codegen' )")
+  uiDepsStart := strings.Index(res.bffContent, "Alias( 'muse_ui-deps' )")
+  expCodegenBlock := res.bffContent[expCodegenStart:uiDepsStart]
+  if !strings.Contains(expCodegenBlock, "'cc_ui_meta'") ||
+    strings.Contains(expCodegenBlock, "cc_ui_qmlcache") ||
+    strings.Contains(expCodegenBlock, "cc_ui_qrc") {
+    t.Fatalf("unexpected muse_ui-export-codegen contents:\n%s", expCodegenBlock)
+  }
+}
+
+func TestRewriteBFFShardingPartitionsAndStubsPrimary(t *testing.T) {
+  tmpDir := t.TempDir()
+
+  input := strings.Join([]string{
+    "  ObjectList( 'libA_objs' )",
+    "  {",
+    "    .CompilerOutputPath = 'D:/b/a'",
+    "    .CompilerInputFiles = { 'D:/s/a1.cpp', 'D:/s/a2.cpp', 'D:/s/a3.cpp', 'D:/s/a4.cpp' }",
+    "  }",
+    "  Library( 'libA' )",
+    "  {",
+    "    .LibrarianAdditionalInputs = { 'libA_objs' }",
+    "    .LibrarianOutput = 'D:/b/a/libA.lib'",
+    "  }",
+    "  ObjectList( 'libB_objs' )",
+    "  {",
+    "    .CompilerOutputPath = 'D:/b/b'",
+    "    .CompilerInputFiles = { 'D:/s/b1.cpp', 'D:/s/b2.cpp', 'D:/s/b3.cpp' }",
+    "  }",
+    "  Library( 'libB' )",
+    "  {",
+    "    .LibrarianAdditionalInputs = { 'libB_objs' }",
+    "    .LibrarianOutput = 'D:/b/b/libB.lib'",
+    "  }",
+    "  ObjectList( 'libC_objs' )",
+    "  {",
+    "    .CompilerOutputPath = 'D:/b/c'",
+    "    .CompilerInputFiles = { 'D:/s/c1.cpp', 'D:/s/c2.cpp' }",
+    "  }",
+    "  Library( 'libC' )",
+    "  {",
+    "    .LibrarianAdditionalInputs = { 'libC_objs' }",
+    "    .LibrarianOutput = 'D:/b/c/libC.lib'",
+    "  }",
+    "  ObjectList( 'libD_objs' )",
+    "  {",
+    "    .CompilerOutputPath = 'D:/b/d'",
+    "    .CompilerInputFiles = { 'D:/s/d1.cpp' }",
+    "  }",
+    "  Library( 'libD' )",
+    "  {",
+    "    .LibrarianAdditionalInputs = { 'libD_objs' }",
+    "    .LibrarianOutput = 'D:/b/d/libD.lib'",
+    "  }",
+    "  Exec( 'lrelease_en' )",
+    "  {",
+    "    .ExecOutput = 'D:/b/locale/en.qm'",
+    "  }",
+    "  Alias( 'lrelease' )",
+    "  {",
+    "    .Targets = { 'lrelease_en' }",
+    "  }",
+    "  Alias( 'app-deps' )",
+    "  {",
+    "    .Targets = { 'libA', 'libB', 'libC', 'libD' }",
+    "  }",
+    "  ObjectList( 'app_objs' )",
+    "  {",
+    "    .PreBuildDependencies = { 'app-deps' }",
+    "    .CompilerOutputPath = 'D:/b/app'",
+    "    .CompilerInputFiles = { 'D:/s/main.cpp' }",
+    "  }",
+    "  Executable( 'MuseScore4' )",
+    "  {",
+    "    .PreBuildDependencies = { 'app-deps' }",
+    "    .Libraries = { 'app_objs', 'libA', 'libB', 'libC', 'libD' }",
+    "  }",
+    "  Alias( 'all' )",
+    "  {",
+    "    .Targets = { 'libA', 'libB', 'libC', 'libD', 'lrelease', 'MuseScore4' }",
+    "  }",
+    "",
+  }, "\n")
+
+  weights := []float64{18.0, 12.0, 12.0}
+  seenLibs := make(map[string]int)
+  var primaryRes rewriteResult
+
+  for s := 1; s <= 3; s++ {
+    res, err := rewriteBFFWithOptions(input, tmpDir, rewriteOptions{
+      decoupleCompileLibs: true,
+      shardCount:          3,
+      shardIndex:          s,
+      shardWeights:        weights,
+    })
+    if err != nil {
+      t.Fatalf("shard %d failed: %v", s, err)
+    }
+    if s == 1 {
+      primaryRes = res
+    } else if res.stubbedRemoteLibs != 0 {
+      t.Fatalf("secondary shard %d must not stub libraries, got %d", s, res.stubbedRemoteLibs)
+    }
+    if len(res.shardLibs) != len(res.shardLibOutputs) {
+      t.Fatalf("shard %d libs/outputs mismatch: %v vs %v", s, res.shardLibs, res.shardLibOutputs)
+    }
+    for _, lib := range res.shardLibs {
+      if prev, dup := seenLibs[lib]; dup {
+        t.Fatalf("library %s assigned to both shard %d and shard %d", lib, prev, s)
+      }
+      seenLibs[lib] = s
+    }
+  }
+
+  if len(seenLibs) != 4 {
+    t.Fatalf("expected all 4 libraries to be partitioned, got %v", seenLibs)
+  }
+  if primaryRes.stubbedRemoteLibs != 4-len(primaryRes.shardLibs) {
+    t.Fatalf("expected %d stubbed remote libs on primary, got %d", 4-len(primaryRes.shardLibs), primaryRes.stubbedRemoteLibs)
+  }
+
+  // Primary replaces every remote Library with a file-path Alias and includes app_objs + lrelease in shard_1.
+  for lib, owner := range seenLibs {
+    if owner == 1 {
+      if !strings.Contains(primaryRes.bffContent, "Library( '"+lib+"' )") {
+        t.Fatalf("primary must keep own Library(%s):\n%s", lib, primaryRes.bffContent)
+      }
+    } else {
+      if strings.Contains(primaryRes.bffContent, "Library( '"+lib+"' )") {
+        t.Fatalf("primary must stub remote Library(%s):\n%s", lib, primaryRes.bffContent)
+      }
+      if !strings.Contains(primaryRes.bffContent, "Alias( '"+lib+"' )") {
+        t.Fatalf("primary missing Alias(%s) stub:\n%s", lib, primaryRes.bffContent)
+      }
+    }
+  }
+
+  shard1Idx := strings.Index(primaryRes.bffContent, "Alias( 'shard_1' )")
+  if shard1Idx < 0 {
+    t.Fatalf("primary missing Alias('shard_1'):\n%s", primaryRes.bffContent)
+  }
+  shard1Block := primaryRes.bffContent[shard1Idx:]
+  for _, want := range []string{"'app_objs'", "'lrelease'"} {
+    if !strings.Contains(shard1Block, want) {
+      t.Fatalf("expected %s in shard_1:\n%s", want, shard1Block)
+    }
+  }
+  if strings.Contains(shard1Block, "'MuseScore4'") {
+    t.Fatalf("shard_1 must not contain MuseScore4 before remote libs arrive:\n%s", shard1Block)
+  }
+  for lib, owner := range seenLibs {
+    if owner != 1 && strings.Contains(shard1Block, "'"+lib+"'") {
+      t.Fatalf("shard_1 must not contain remote lib %s:\n%s", lib, shard1Block)
+    }
+  }
+}
+

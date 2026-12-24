@@ -9,6 +9,8 @@ import (
   "os"
   "path/filepath"
   "regexp"
+  "sort"
+  "strconv"
   "strings"
 )
 
@@ -24,26 +26,40 @@ type rewriteOptions struct {
   msvcExtraFiles        []string
   workerConnectionLimit int
   decoupleCompileLibs   bool
+  shardCount            int
+  shardIndex            int
+  shardWeights          []float64
 }
 
 type rewriteResult struct {
-  bffContent         string
-  unityCount         int
-  objectListCount    int
-  writtenFiles       int
-  fixedObjRefs       int
-  updatedMSVC        int
-  updatedSettings    int
-  compileDepsAliases int
-  decoupledDeps      int
-  decoupledExecs     int
-  totalObjects       int
-  totalLibraries     int
+  bffContent           string
+  unityCount           int
+  objectListCount      int
+  writtenFiles         int
+  fixedObjRefs         int
+  updatedMSVC          int
+  updatedSettings      int
+  compileDepsAliases   int
+  exportCodegenAliases int
+  exportDepsAliases    int
+  decoupledDeps        int
+  decoupledExecs       int
+  totalObjects         int
+  totalLibraries       int
+  shardLibs            []string
+  shardLibOutputs      []string
+  stubbedRemoteLibs    int
 }
 
 type buildStats struct {
   Objects   int `json:"objects"`
   Libraries int `json:"libraries"`
+}
+
+type shardManifest struct {
+  ShardIndex int      `json:"shard_index"`
+  ShardCount int      `json:"shard_count"`
+  Libraries  []string `json:"libraries"`
 }
 
 var (
@@ -68,16 +84,29 @@ func main() {
   statsOutPath := flag.String("stats-out", "", "path to write JSON build object/library counts")
   workerConnLimit := flag.Int("worker-connection-limit", 0, "optional FASTBuild Settings .WorkerConnectionLimit override (default 0 = unchanged)")
   decoupleCompile := flag.Bool("decouple-compile-libs", false, "decouple ObjectList and autogen dependencies from upstream static Library nodes")
+  shardCount := flag.Int("shard-count", 1, "total number of coordinator shards (default 1 = no sharding)")
+  shardIndex := flag.Int("shard-index", 1, "1-based index of this coordinator shard (1 = primary, 2..K = secondary)")
+  shardWeightsArg := flag.String("shard-weights", "", "optional comma-separated positive coordinator speed weights for sharding")
+  shardManifestOut := flag.String("shard-manifest-out", "", "optional path to write JSON manifest of .lib paths owned by this shard")
   flag.Parse()
 
   if flag.NArg() != 1 {
-    fmt.Fprintf(os.Stderr, "usage: %s [-msvc-extra-files file] [-stats-out file] [-worker-connection-limit N] [-decouple-compile-libs] <path-to-fbuild.bff>\n", os.Args[0])
+    fmt.Fprintf(os.Stderr, "usage: %s [-msvc-extra-files file] [-stats-out file] [-worker-connection-limit N] [-decouple-compile-libs] [-shard-count K] [-shard-index S] [-shard-weights w1,w2,...] [-shard-manifest-out file] <path-to-fbuild.bff>\n", os.Args[0])
+    os.Exit(2)
+  }
+
+  weights, err := parseShardWeights(*shardWeightsArg)
+  if err != nil {
+    fmt.Fprintf(os.Stderr, "fbuild-unity-order: invalid -shard-weights: %v\n", err)
     os.Exit(2)
   }
 
   opts := rewriteOptions{
     workerConnectionLimit: *workerConnLimit,
     decoupleCompileLibs:   *decoupleCompile,
+    shardCount:            *shardCount,
+    shardIndex:            *shardIndex,
+    shardWeights:          weights,
   }
   if *extraFilesPath != "" {
     extras, err := readLinesFile(*extraFilesPath)
@@ -121,19 +150,62 @@ func main() {
     }
   }
 
+  if *shardManifestOut != "" {
+    manifestBytes, err := json.MarshalIndent(shardManifest{
+      ShardIndex: opts.shardIndex,
+      ShardCount: opts.shardCount,
+      Libraries:  res.shardLibOutputs,
+    }, "", "  ")
+    if err != nil {
+      fmt.Fprintf(os.Stderr, "fbuild-unity-order: marshal shard manifest: %v\n", err)
+      os.Exit(1)
+    }
+    if err := os.WriteFile(*shardManifestOut, manifestBytes, 0644); err != nil {
+      fmt.Fprintf(os.Stderr, "fbuild-unity-order: write %s: %v\n", *shardManifestOut, err)
+      os.Exit(1)
+    }
+  }
+
   fmt.Printf(
-    "fbuild-unity-order: materialized %d unity files (%d written) across %d ObjectList blocks; fixed %d ObjectNode refs; updated %d MSVC compilers; emitted %d compile-deps aliases and decoupled %d compile lib deps (%d in Exec); totals=%d objects, %d libs\n",
+    "fbuild-unity-order: materialized %d unity files (%d written) across %d ObjectList blocks; fixed %d ObjectNode refs; updated %d MSVC compilers; emitted %d compile-deps, %d export-codegen, %d export-deps aliases and decoupled %d compile lib deps (%d in Exec); shard=%d/%d (%d libs, %d stubbed); totals=%d objects, %d libs\n",
     res.unityCount,
     res.writtenFiles,
     res.objectListCount,
     res.fixedObjRefs,
     res.updatedMSVC,
     res.compileDepsAliases,
+    res.exportCodegenAliases,
+    res.exportDepsAliases,
     res.decoupledDeps,
     res.decoupledExecs,
+    opts.shardIndex,
+    opts.shardCount,
+    len(res.shardLibs),
+    res.stubbedRemoteLibs,
     res.totalObjects,
     res.totalLibraries,
   )
+}
+
+func parseShardWeights(raw string) ([]float64, error) {
+  trimmed := strings.TrimSpace(raw)
+  if trimmed == "" {
+    return nil, nil
+  }
+  parts := strings.Split(trimmed, ",")
+  weights := make([]float64, 0, len(parts))
+  for _, p := range parts {
+    s := strings.TrimSpace(p)
+    if s == "" {
+      continue
+    }
+    val, err := strconv.ParseFloat(s, 64)
+    if err != nil || val <= 0 {
+      return nil, fmt.Errorf("weight %q must be a positive number", s)
+    }
+    weights = append(weights, val)
+  }
+  return weights, nil
 }
 
 func readLinesFile(path string) ([]string, error) {
@@ -232,6 +304,18 @@ func rewriteBFFWithOptions(content string, bffDir string, opts rewriteOptions) (
     i = blockEnd + 1
   }
 
+  shardCount := opts.shardCount
+  shardIndex := opts.shardIndex
+  if shardCount <= 1 {
+    shardCount = 1
+    shardIndex = 1
+  } else {
+    if shardIndex < 1 || shardIndex > shardCount {
+      return rewriteResult{}, fmt.Errorf("invalid shard-index %d for shard-count %d", shardIndex, shardCount)
+    }
+    opts.decoupleCompileLibs = true
+  }
+
   // Analyze static Library and *-deps Alias relationships so compilation and Qt codegen
   // can wait only on upstream codegen products instead of upstream .lib archives.
   var graph compileDepsGraph
@@ -243,17 +327,29 @@ func rewriteBFFWithOptions(content string, bffDir string, opts rewriteOptions) (
     }
   }
 
+  var plan shardPlan
+  if shardCount > 1 {
+    var err error
+    plan, err = buildShardPlan(afterPass2, graph, shardCount, shardIndex, opts.shardWeights)
+    if err != nil {
+      return rewriteResult{}, err
+    }
+  }
+
   // Pass 3: update Settings WorkerConnectionLimit, MSVC Compiler_C/Compiler_CXX ExtraFiles,
   // fix direct .obj refs in Exec()/Alias(), decouple compile-time static Library barriers,
-  // and count Library() blocks.
+  // stub remote Libraries on Primary when sharding, and count Library() blocks.
   var output []string
   fixedObjRefs := 0
   updatedMSVC := 0
   updatedSettings := 0
   compileDepsAliases := 0
+  exportCodegenAliases := 0
+  exportDepsAliases := 0
   decoupledDeps := 0
   decoupledExecs := 0
   totalLibraries := 0
+  stubbedRemoteLibs := 0
 
   for i := 0; i < len(afterPass2); {
     if opts.workerConnectionLimit > 0 && updatedSettings == 0 && settingsStartRe.MatchString(afterPass2[i]) {
@@ -303,12 +399,23 @@ func rewriteBFFWithOptions(content string, bffDir string, opts rewriteOptions) (
       continue
     }
 
-    if libraryStartRe.MatchString(afterPass2[i]) {
+    if lm := libraryStartRe.FindStringSubmatch(afterPass2[i]); lm != nil {
+      libIndent := lm[1]
+      libName := lm[2]
       totalLibraries++
       if opts.decoupleCompileLibs {
         blockEnd, err := findBlockEnd(afterPass2, i+1)
         if err != nil {
           return rewriteResult{}, fmt.Errorf("Library at line %d: %w", i+1, err)
+        }
+        // On Primary in multi-coordinator mode, replace remote-shard static libraries
+        // with file-path Aliases so Phase 3 links the uploaded .lib files directly.
+        if shardCount > 1 && shardIndex == 1 && plan.remoteLibs[libName] {
+          libOut := plan.libOutput[libName]
+          output = append(output, formatAliasBlock(libIndent, libName, []string{libOut})...)
+          stubbedRemoteLibs++
+          i = blockEnd + 1
+          continue
         }
         rewritten, decoupled, err := decoupleObjectListPreBuildDeps(afterPass2[i:blockEnd+1], i, graph)
         if err != nil {
@@ -387,6 +494,16 @@ func rewriteBFFWithOptions(content string, bffDir string, opts rewriteOptions) (
       }
       output = append(output, rewritten...)
 
+      // Emit a filtered export-codegen alias after *-custom-commands when it mixes
+      // private qmlcache/rcc codegen with exported metadata or generated headers.
+      if opts.decoupleCompileLibs && graph.customCmdHasPrivate[aliasName] {
+        exportTargets := graph.exportCodegenTargets[aliasName]
+        if len(exportTargets) > 0 {
+          output = append(output, formatAliasBlock(aliasIndent, exportCodegenAliasName(aliasName), exportTargets)...)
+          exportCodegenAliases++
+        }
+      }
+
       // Emit a companion compile-only alias right after each *-deps alias that had
       // static Library entries so ObjectList blocks and downstream codegen can depend
       // on it without affecting linker dependencies on the original *-deps alias.
@@ -399,6 +516,17 @@ func rewriteBFFWithOptions(content string, bffDir string, opts rewriteOptions) (
         }
       }
 
+      // Emit a downstream-only export-deps alias whenever excluding private
+      // qmlcache/rcc codegen produces a narrower dependency set for consumers.
+      if opts.decoupleCompileLibs && graph.depsHasExport[aliasName] {
+        targets := graph.exportTargets[aliasName]
+        if len(targets) > 0 {
+          exportAliasName := exportDepsAliasName(aliasName)
+          output = append(output, formatAliasBlock(aliasIndent, exportAliasName, targets)...)
+          exportDepsAliases++
+        }
+      }
+
       i = blockEnd + 1
       continue
     }
@@ -407,19 +535,35 @@ func rewriteBFFWithOptions(content string, bffDir string, opts rewriteOptions) (
     i++
   }
 
+  if shardCount > 1 {
+    shardTargets, err := computeShardAliasTargets(output, plan, shardIndex)
+    if err != nil {
+      return rewriteResult{}, err
+    }
+    if len(shardTargets) > 0 {
+      shardAliasName := fmt.Sprintf("shard_%d", shardIndex)
+      output = append(output, formatAliasBlock("", shardAliasName, shardTargets)...)
+    }
+  }
+
   return rewriteResult{
-    bffContent:         strings.Join(output, "\n"),
-    unityCount:         len(unities),
-    objectListCount:    objListCount,
-    writtenFiles:       writtenCount,
-    fixedObjRefs:       fixedObjRefs,
-    updatedMSVC:        updatedMSVC,
-    updatedSettings:    updatedSettings,
-    compileDepsAliases: compileDepsAliases,
-    decoupledDeps:      decoupledDeps,
-    decoupledExecs:     decoupledExecs,
-    totalObjects:       len(objOwner),
-    totalLibraries:     totalLibraries,
+    bffContent:           strings.Join(output, "\n"),
+    unityCount:           len(unities),
+    objectListCount:      objListCount,
+    writtenFiles:         writtenCount,
+    fixedObjRefs:         fixedObjRefs,
+    updatedMSVC:          updatedMSVC,
+    updatedSettings:      updatedSettings,
+    compileDepsAliases:   compileDepsAliases,
+    exportCodegenAliases: exportCodegenAliases,
+    exportDepsAliases:    exportDepsAliases,
+    decoupledDeps:        decoupledDeps,
+    decoupledExecs:       decoupledExecs,
+    totalObjects:         len(objOwner),
+    totalLibraries:       totalLibraries,
+    shardLibs:            plan.ownLibs,
+    shardLibOutputs:      plan.ownLibOutputs,
+    stubbedRemoteLibs:    stubbedRemoteLibs,
   }, nil
 }
 
@@ -908,16 +1052,41 @@ func rewriteAliasBlock(blockLines []string, objOwner map[string]string) ([]strin
 }
 
 type compileDepsGraph struct {
-  libraryLine    map[string]int
-  defLine        map[string]int
-  depsHasLib     map[string]bool
-  codegenExecs   map[string]bool
-  compileTargets map[string][]string
-  libCompileDeps map[string][]string
+  libraryLine           map[string]int
+  defLine               map[string]int
+  depsHasLib            map[string]bool
+  depsHasExport         map[string]bool
+  customCmdHasPrivate   map[string]bool
+  customCmdPrivateCount map[string]int
+  codegenExecs          map[string]bool
+  compileTargets        map[string][]string
+  exportCodegenTargets  map[string][]string
+  exportTargets         map[string][]string
+  libCompileDeps        map[string][]string
 }
 
 func compileDepsAliasName(depsAlias string) string {
   return strings.TrimSuffix(depsAlias, "-deps") + "-compile-deps"
+}
+
+func exportDepsAliasName(depsAlias string) string {
+  return strings.TrimSuffix(depsAlias, "-deps") + "-export-deps"
+}
+
+func exportCodegenAliasName(customCmdAlias string) string {
+  return strings.TrimSuffix(customCmdAlias, "-custom-commands") + "-export-codegen"
+}
+
+func isPrivateLibraryExecOutput(out string) bool {
+  norm := strings.ToLower(strings.ReplaceAll(out, "\\", "/"))
+  if strings.Contains(norm, "/.rcc/qmlcache/") {
+    return true
+  }
+  base := pathBase(norm)
+  if strings.HasPrefix(base, "qrc_") && strings.HasSuffix(base, ".cpp") && !strings.HasSuffix(base, "tmp.cpp") {
+    return true
+  }
+  return false
 }
 
 func isCodegenAliasName(name string) bool {
@@ -956,22 +1125,58 @@ func parseAliasTargetsFromBlock(blockLines []string) ([]string, error) {
   return targets, nil
 }
 
+func parseStringPropFromBlock(blockLines []string, prop string) string {
+  for _, line := range blockLines {
+    if sm := assignStrRe.FindStringSubmatch(line); sm != nil && sm[1] == prop {
+      return sm[2]
+    }
+  }
+  return ""
+}
+
+func parseArrayPropFromBlock(blockLines []string, prop string) ([]string, error) {
+  var items []string
+  for i := 0; i < len(blockLines); {
+    am := assignArrRe.FindStringSubmatch(blockLines[i])
+    if am != nil && am[2] == prop {
+      parsed, endIdx, err := parseArray(blockLines, i)
+      if err != nil {
+        return nil, fmt.Errorf("parse .%s: %w", prop, err)
+      }
+      items = append(items, parsed...)
+      i = endIdx + 1
+      continue
+    }
+    i++
+  }
+  return items, nil
+}
+
 // buildCompileDepsGraph computes transitive compile-only dependency lists for every
 // *-deps Alias and static Library so C++ compilation and Qt autogen wait only on
-// upstream codegen products instead of upstream static library archiving.
+// upstream codegen products instead of upstream static library archiving, while
+// keeping private qmlcachegen/rcc codegen local to its owning library.
 func buildCompileDepsGraph(lines []string) (compileDepsGraph, error) {
   graph := compileDepsGraph{
-    libraryLine:    make(map[string]int),
-    defLine:        make(map[string]int),
-    depsHasLib:     make(map[string]bool),
-    codegenExecs:   make(map[string]bool),
-    compileTargets: make(map[string][]string),
-    libCompileDeps: make(map[string][]string),
+    libraryLine:           make(map[string]int),
+    defLine:               make(map[string]int),
+    depsHasLib:            make(map[string]bool),
+    depsHasExport:         make(map[string]bool),
+    customCmdHasPrivate:   make(map[string]bool),
+    customCmdPrivateCount: make(map[string]int),
+    codegenExecs:          make(map[string]bool),
+    compileTargets:        make(map[string][]string),
+    exportCodegenTargets:  make(map[string][]string),
+    exportTargets:         make(map[string][]string),
+    libCompileDeps:        make(map[string][]string),
   }
 
   var libraryOrder []string
   var depsAliasOrder []string
+  var customCmdOrder []string
   depsAliasTargets := make(map[string][]string)
+  customCmdTargets := make(map[string][]string)
+  isPrivateExec := make(map[string]bool)
 
   for i := 0; i < len(lines); {
     if lm := libraryStartRe.FindStringSubmatch(lines[i]); lm != nil {
@@ -981,6 +1186,25 @@ func buildCompileDepsGraph(lines []string) (compileDepsGraph, error) {
         libraryOrder = append(libraryOrder, name)
       }
       i++
+      continue
+    }
+
+    if em := execStartRe.FindStringSubmatch(lines[i]); em != nil {
+      name := em[2]
+      blockEnd, err := findBlockEnd(lines, i+1)
+      if err != nil {
+        return compileDepsGraph{}, fmt.Errorf("Exec(%s) at line %d: %w", name, i+1, err)
+      }
+      if name != "" {
+        if _, exists := graph.defLine[name]; !exists {
+          graph.defLine[name] = i
+        }
+        execOut := parseStringPropFromBlock(lines[i:blockEnd+1], "ExecOutput")
+        if isPrivateLibraryExecOutput(execOut) {
+          isPrivateExec[name] = true
+        }
+      }
+      i = blockEnd + 1
       continue
     }
 
@@ -994,6 +1218,7 @@ func buildCompileDepsGraph(lines []string) (compileDepsGraph, error) {
         graph.defLine[name] = i
       }
       isDeps := strings.HasSuffix(name, "-deps")
+      isCustomCmd := strings.HasSuffix(name, "-custom-commands")
       isCodegen := isCodegenAliasName(name)
       if isDeps || isCodegen {
         targets, err := parseAliasTargetsFromBlock(lines[i : blockEnd+1])
@@ -1003,6 +1228,10 @@ func buildCompileDepsGraph(lines []string) (compileDepsGraph, error) {
         if isDeps {
           depsAliasOrder = append(depsAliasOrder, name)
           depsAliasTargets[name] = targets
+        }
+        if isCustomCmd {
+          customCmdOrder = append(customCmdOrder, name)
+          customCmdTargets[name] = targets
         }
         if isCodegen {
           for _, target := range targets {
@@ -1015,6 +1244,27 @@ func buildCompileDepsGraph(lines []string) (compileDepsGraph, error) {
     }
 
     i++
+  }
+
+  // Classify *-custom-commands aliases so downstream targets skip private qmlcache/rcc steps.
+  for _, ccName := range customCmdOrder {
+    var exported []string
+    privateCount := 0
+    for _, target := range customCmdTargets[ccName] {
+      if isPrivateExec[target] {
+        privateCount++
+      } else {
+        exported = append(exported, target)
+      }
+    }
+    if privateCount > 0 {
+      graph.customCmdHasPrivate[ccName] = true
+      graph.customCmdPrivateCount[ccName] = privateCount
+      graph.exportCodegenTargets[ccName] = exported
+      if len(exported) > 0 {
+        graph.defLine[exportCodegenAliasName(ccName)] = graph.defLine[ccName]
+      }
+    }
   }
 
   for _, depsName := range depsAliasOrder {
@@ -1056,8 +1306,42 @@ func buildCompileDepsGraph(lines []string) (compileDepsGraph, error) {
         }
       }
 
+      var exported []string
+      expSeen := make(map[string]bool)
+      addExport := func(name string) {
+        if !expSeen[name] {
+          expSeen[name] = true
+          exported = append(exported, name)
+        }
+      }
+      for _, item := range resolved {
+        if isPrivateExec[item] {
+          continue
+        }
+        if graph.customCmdHasPrivate[item] {
+          if len(graph.exportCodegenTargets[item]) > 0 {
+            addExport(exportCodegenAliasName(item))
+          }
+          continue
+        }
+        addExport(item)
+      }
+
       if !equalStringSlices(graph.compileTargets[depsName], resolved) {
         graph.compileTargets[depsName] = resolved
+        changed = true
+      }
+
+      hasExportDiff := !equalStringSlices(resolved, exported)
+      if graph.depsHasExport[depsName] != hasExportDiff {
+        graph.depsHasExport[depsName] = hasExportDiff
+        if hasExportDiff {
+          graph.defLine[exportDepsAliasName(depsName)] = graph.defLine[depsName]
+        }
+        changed = true
+      }
+      if !equalStringSlices(graph.exportTargets[depsName], exported) {
+        graph.exportTargets[depsName] = exported
         changed = true
       }
     }
@@ -1079,7 +1363,11 @@ func buildCompileDepsGraph(lines []string) (compileDepsGraph, error) {
       }
 
       depsAlias := libName + "-deps"
-      if targets, ok := graph.compileTargets[depsAlias]; ok && len(targets) > 0 {
+      if graph.depsHasExport[depsAlias] {
+        if len(graph.exportTargets[depsAlias]) > 0 {
+          add(exportDepsAliasName(depsAlias))
+        }
+      } else if targets, ok := graph.compileTargets[depsAlias]; ok && len(targets) > 0 {
         if graph.depsHasLib[depsAlias] {
           add(compileDepsAliasName(depsAlias))
         } else {
@@ -1091,9 +1379,16 @@ func buildCompileDepsGraph(lines []string) (compileDepsGraph, error) {
         "_automoc_json_extraction",
         "_qmltyperegistration",
         "-pre-build",
-        "-custom-commands",
       } {
         add(libName + suffix)
+      }
+      customAlias := libName + "-custom-commands"
+      if graph.customCmdHasPrivate[customAlias] {
+        if len(graph.exportCodegenTargets[customAlias]) > 0 {
+          add(exportCodegenAliasName(customAlias))
+        }
+      } else {
+        add(customAlias)
       }
 
       if !equalStringSlices(graph.libCompileDeps[libName], deps) {
@@ -1108,6 +1403,301 @@ func buildCompileDepsGraph(lines []string) (compileDepsGraph, error) {
   }
 
   return graph, nil
+}
+
+type shardPlan struct {
+  ownerShard    map[string]int
+  remoteLibs    map[string]bool
+  libOutput     map[string]string
+  ownLibs       []string
+  ownLibOutputs []string
+  exeObjLists   []string
+  allTargets    []string
+}
+
+type weightedLib struct {
+  name   string
+  weight int
+}
+
+// buildShardPlan deterministically partitions static Library targets across 1..shardCount
+// using weighted Longest Processing Time scheduling scaled by coordinator speed weights.
+func buildShardPlan(
+  lines []string,
+  graph compileDepsGraph,
+  shardCount int,
+  shardIndex int,
+  shardWeights []float64,
+) (shardPlan, error) {
+  objListFileCount := make(map[string]int)
+  libOutput := make(map[string]string)
+  libInputs := make(map[string][]string)
+  var libOrder []string
+  var exeAndDLLLibs []string
+  var allTargets []string
+
+  for i := 0; i < len(lines); {
+    if om := objListStartRe.FindStringSubmatch(lines[i]); om != nil {
+      name := om[2]
+      blockEnd, err := findBlockEnd(lines, i+1)
+      if err != nil {
+        return shardPlan{}, fmt.Errorf("ObjectList(%s) at line %d: %w", name, i+1, err)
+      }
+      files, err := parseArrayPropFromBlock(lines[i:blockEnd+1], "CompilerInputFiles")
+      if err != nil {
+        return shardPlan{}, fmt.Errorf("ObjectList(%s): %w", name, err)
+      }
+      objListFileCount[name] = len(files)
+      i = blockEnd + 1
+      continue
+    }
+
+    if lm := libraryStartRe.FindStringSubmatch(lines[i]); lm != nil {
+      name := lm[2]
+      blockEnd, err := findBlockEnd(lines, i+1)
+      if err != nil {
+        return shardPlan{}, fmt.Errorf("Library(%s) at line %d: %w", name, i+1, err)
+      }
+      block := lines[i : blockEnd+1]
+      outPath := parseStringPropFromBlock(block, "LibrarianOutput")
+      inputs, err := parseArrayPropFromBlock(block, "LibrarianAdditionalInputs")
+      if err != nil {
+        return shardPlan{}, fmt.Errorf("Library(%s): %w", name, err)
+      }
+      if _, exists := libOutput[name]; !exists {
+        libOrder = append(libOrder, name)
+      }
+      libOutput[name] = outPath
+      libInputs[name] = inputs
+      i = blockEnd + 1
+      continue
+    }
+
+    if dllStartRe.MatchString(lines[i]) || exeStartRe.MatchString(lines[i]) {
+      blockEnd, err := findBlockEnd(lines, i+1)
+      if err != nil {
+        return shardPlan{}, fmt.Errorf("Linker node at line %d: %w", i+1, err)
+      }
+      libs, err := parseArrayPropFromBlock(lines[i:blockEnd+1], "Libraries")
+      if err != nil {
+        return shardPlan{}, err
+      }
+      exeAndDLLLibs = append(exeAndDLLLibs, libs...)
+      i = blockEnd + 1
+      continue
+    }
+
+    if am := aliasStartRe.FindStringSubmatch(lines[i]); am != nil && am[2] == "all" {
+      blockEnd, err := findBlockEnd(lines, i+1)
+      if err != nil {
+        return shardPlan{}, fmt.Errorf("Alias(all) at line %d: %w", i+1, err)
+      }
+      targets, err := parseAliasTargetsFromBlock(lines[i : blockEnd+1])
+      if err != nil {
+        return shardPlan{}, err
+      }
+      allTargets = targets
+      i = blockEnd + 1
+      continue
+    }
+
+    i++
+  }
+
+  // Identify ObjectList targets compiled directly into executables or DLLs so Primary
+  // builds them in Phase 1 while waiting for remote shards.
+  var exeObjLists []string
+  seenExeObj := make(map[string]bool)
+  exeObjCount := 0
+  for _, item := range exeAndDLLLibs {
+    if cnt, isObjList := objListFileCount[item]; isObjList && !seenExeObj[item] {
+      seenExeObj[item] = true
+      exeObjLists = append(exeObjLists, item)
+      exeObjCount += cnt
+    }
+  }
+
+  capacities := make([]float64, shardCount)
+  for s := 0; s < shardCount; s++ {
+    if s < len(shardWeights) && shardWeights[s] > 0 {
+      capacities[s] = shardWeights[s]
+    } else {
+      capacities[s] = 1.0
+    }
+  }
+
+  loads := make([]float64, shardCount)
+  if exeObjCount > 0 {
+    // Reserve headroom on Primary for executable objects and standalone lrelease targets.
+    loads[0] = float64(2*exeObjCount + 30)
+  }
+
+  ownerShard := make(map[string]int, len(libOrder))
+  var shardable []weightedLib
+  for _, libName := range libOrder {
+    if libOutput[libName] == "" {
+      // Static libraries without an explicit output path stay on Primary.
+      ownerShard[libName] = 1
+      continue
+    }
+    objCount := 0
+    for _, inp := range libInputs[libName] {
+      if cnt, ok := objListFileCount[inp]; ok {
+        objCount += cnt
+      } else if strings.HasSuffix(strings.ToLower(inp), ".obj") {
+        objCount++
+      }
+    }
+    privExecs := graph.customCmdPrivateCount[libName+"-custom-commands"]
+    weight := 2*objCount + privExecs + 1
+    shardable = append(shardable, weightedLib{name: libName, weight: weight})
+  }
+
+  sort.Slice(shardable, func(i int, j int) bool {
+    if shardable[i].weight != shardable[j].weight {
+      return shardable[i].weight > shardable[j].weight
+    }
+    return shardable[i].name < shardable[j].name
+  })
+
+  for _, item := range shardable {
+    bestShard := 0
+    bestRatio := (loads[0] + float64(item.weight)) / capacities[0]
+    for s := 1; s < shardCount; s++ {
+      ratio := (loads[s] + float64(item.weight)) / capacities[s]
+      if ratio < bestRatio {
+        bestRatio = ratio
+        bestShard = s
+      }
+    }
+    loads[bestShard] += float64(item.weight)
+    ownerShard[item.name] = bestShard + 1
+  }
+
+  remoteLibs := make(map[string]bool)
+  var ownLibs []string
+  var ownLibOutputs []string
+  for _, libName := range libOrder {
+    owner := ownerShard[libName]
+    if owner == shardIndex {
+      ownLibs = append(ownLibs, libName)
+      if outPath := libOutput[libName]; outPath != "" {
+        ownLibOutputs = append(ownLibOutputs, outPath)
+      }
+    } else {
+      remoteLibs[libName] = true
+    }
+  }
+
+  return shardPlan{
+    ownerShard:    ownerShard,
+    remoteLibs:    remoteLibs,
+    libOutput:     libOutput,
+    ownLibs:       ownLibs,
+    ownLibOutputs: ownLibOutputs,
+    exeObjLists:   exeObjLists,
+    allTargets:    allTargets,
+  }, nil
+}
+
+// computeShardAliasTargets builds the exact target list for Alias('shard_S').
+// On Secondary shards it builds only that shard's static libraries.
+// On Primary it builds Shard 1 libraries plus executable ObjectLists and any targets
+// in Alias('all') that do not transitively depend on a remote-shard library.
+func computeShardAliasTargets(outputLines []string, plan shardPlan, shardIndex int) ([]string, error) {
+  if shardIndex > 1 {
+    return append([]string(nil), plan.ownLibs...), nil
+  }
+
+  depsByNode := make(map[string][]string)
+  for i := 0; i < len(outputLines); {
+    var nodeName string
+    var props []string
+
+    if am := aliasStartRe.FindStringSubmatch(outputLines[i]); am != nil {
+      nodeName = am[2]
+      props = []string{"Targets"}
+    } else if om := objListStartRe.FindStringSubmatch(outputLines[i]); om != nil {
+      nodeName = om[2]
+      props = []string{"PreBuildDependencies"}
+    } else if lm := libraryStartRe.FindStringSubmatch(outputLines[i]); lm != nil {
+      nodeName = lm[2]
+      props = []string{"PreBuildDependencies", "LibrarianAdditionalInputs"}
+    } else if dm := dllStartRe.FindStringSubmatch(outputLines[i]); dm != nil && dm[2] != "" {
+      nodeName = dm[2]
+      props = []string{"PreBuildDependencies", "Libraries"}
+    } else if xm := exeStartRe.FindStringSubmatch(outputLines[i]); xm != nil && xm[2] != "" {
+      nodeName = xm[2]
+      props = []string{"PreBuildDependencies", "Libraries"}
+    } else if em := execStartRe.FindStringSubmatch(outputLines[i]); em != nil && em[2] != "" {
+      nodeName = em[2]
+      props = []string{"PreBuildDependencies", "ExecInput"}
+    } else {
+      i++
+      continue
+    }
+
+    blockEnd, err := findBlockEnd(outputLines, i+1)
+    if err != nil {
+      return nil, fmt.Errorf("node(%s) at line %d: %w", nodeName, i+1, err)
+    }
+    block := outputLines[i : blockEnd+1]
+    for _, prop := range props {
+      items, err := parseArrayPropFromBlock(block, prop)
+      if err != nil {
+        return nil, err
+      }
+      depsByNode[nodeName] = append(depsByNode[nodeName], items...)
+    }
+    i = blockEnd + 1
+  }
+
+  memo := make(map[string]bool)
+  visiting := make(map[string]bool)
+  var reachesRemote func(name string) bool
+  reachesRemote = func(name string) bool {
+    if plan.remoteLibs[name] {
+      return true
+    }
+    if val, ok := memo[name]; ok {
+      return val
+    }
+    if visiting[name] {
+      return false
+    }
+    visiting[name] = true
+    found := false
+    for _, dep := range depsByNode[name] {
+      if reachesRemote(dep) {
+        found = true
+        break
+      }
+    }
+    visiting[name] = false
+    memo[name] = found
+    return found
+  }
+
+  var targets []string
+  seen := make(map[string]bool)
+  addTarget := func(name string) {
+    if !seen[name] && !reachesRemote(name) {
+      seen[name] = true
+      targets = append(targets, name)
+    }
+  }
+
+  for _, libName := range plan.ownLibs {
+    addTarget(libName)
+  }
+  for _, objList := range plan.exeObjLists {
+    addTarget(objList)
+  }
+  for _, t := range plan.allTargets {
+    addTarget(t)
+  }
+
+  return targets, nil
 }
 
 func isAutogenAliasName(name string) bool {

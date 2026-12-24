@@ -131,10 +131,79 @@ def select_leader(entries: list[dict[str, Any]]) -> dict[str, Any]:
     return max(entries, key=lambda item: (float(item["score"]), -int(item["node"])))
 
 
+def assign_cluster_roles(
+    entries: list[dict[str, Any]],
+    coordinator_count: int = 1,
+    strategy: str = "fastest",
+) -> dict[str, Any]:
+    """Assign K coordinators and disjoint speed-balanced worker pools."""
+    if not entries:
+        raise ValueError("cannot assign roles from empty candidate list")
+
+    ranked = sorted(entries, key=lambda item: (-float(item["score"]), int(item["node"])))
+    k = max(1, min(int(coordinator_count), len(ranked)))
+
+    normalized_strategy = (strategy or "fastest").strip().lower()
+    if normalized_strategy == "mid" and len(ranked) >= 2 * k:
+        coordinators = ranked[k : 2 * k]
+        workers = ranked[:k] + ranked[2 * k :]
+    else:
+        normalized_strategy = "fastest"
+        coordinators = ranked[:k]
+        workers = ranked[k:]
+
+    # Sort workers fastest-first and distribute them proportionally to coordinator speed.
+    workers_sorted = sorted(workers, key=lambda item: (-float(item["score"]), int(item["node"])))
+    coord_caps = [max(0.01, float(item["score"])) for item in coordinators]
+    shard_worker_nodes: list[list[int]] = [[] for _ in range(k)]
+    shard_worker_sums: list[float] = [0.0 for _ in range(k)]
+    worker_to_shard: dict[str, int] = {}
+
+    for worker in workers_sorted:
+        w_score = max(0.01, float(worker["score"]))
+        best_idx = 0
+        best_ratio = (shard_worker_sums[0] + w_score) / coord_caps[0]
+        for idx in range(1, k):
+            ratio = (shard_worker_sums[idx] + w_score) / coord_caps[idx]
+            if ratio < best_ratio:
+                best_ratio = ratio
+                best_idx = idx
+        shard_worker_nodes[best_idx].append(int(worker["node"]))
+        shard_worker_sums[best_idx] += float(worker["score"])
+        worker_to_shard[str(int(worker["node"]))] = best_idx + 1
+
+    shard_entries: list[dict[str, Any]] = []
+    for idx, coord in enumerate(coordinators):
+        shard_entries.append(
+            {
+                "shard_index": idx + 1,
+                "node": int(coord["node"]),
+                "ip": str(coord["ip"]),
+                "score": float(coord["score"]),
+                "cpu": str(coord["cpu"]),
+                "worker_nodes": shard_worker_nodes[idx],
+                "worker_speed_sum": round(shard_worker_sums[idx], 2),
+            }
+        )
+
+    return {
+        "strategy": normalized_strategy,
+        "coordinator_count": k,
+        "coordinators": shard_entries,
+        "worker_to_shard": worker_to_shard,
+    }
+
+
 def format_node_job_name(node_idx: int, total_nodes: int) -> str:
     """Format matrix job display name with zero-padding matching the workflow matrix."""
     width = len(str(total_nodes))
     return f"node ({node_idx:0{width}d}/{total_nodes})"
+
+
+def format_node_hostname(prefix: str, node_idx: int, total_nodes: int) -> str:
+    """Format Tailscale hostname with zero-padding matching the workflow matrix."""
+    width = len(str(total_nodes))
+    return f"{prefix}{node_idx:0{width}d}".lower()
 
 
 def parse_node_index(hostname: str, prefix: str) -> int | None:
@@ -270,11 +339,13 @@ def run_referee_election(
     prefix: str,
     port: int,
     state: ElectionState,
+    coordinator_count: int = 1,
+    strategy: str = "fastest",
     collect_window_sec: float = 15.0,
     max_wait_sec: float = 35.0,
     ack_wait_sec: float = 8.0,
 ) -> dict[str, Any]:
-    """Collect benchmark scores from peers, decide the winner, and serve the decision."""
+    """Collect benchmark scores from peers, assign coordinators/workers, and serve the decision."""
     scores: dict[int, dict[str, Any]] = {int(self_entry["node"]): self_entry}
     start = time.time()
     first_peer_time: float | None = None
@@ -319,20 +390,28 @@ def run_referee_election(
             time.sleep(0.5)
 
     ordered = [scores[k] for k in sorted(scores)]
-    winner = select_leader(ordered)
+    assignment = assign_cluster_roles(ordered, coordinator_count=coordinator_count, strategy=strategy)
+    primary = assignment["coordinators"][0]
     decision: dict[str, Any] = {
         "status": "decided",
-        "leader_node": int(winner["node"]),
-        "leader_ip": str(winner["ip"]),
-        "leader_score": float(winner["score"]),
-        "leader_cpu": str(winner["cpu"]),
+        "strategy": assignment["strategy"],
+        "coordinator_count": assignment["coordinator_count"],
+        "leader_node": int(primary["node"]),
+        "leader_ip": str(primary["ip"]),
+        "leader_score": float(primary["score"]),
+        "leader_cpu": str(primary["cpu"]),
+        "coordinators": assignment["coordinators"],
+        "worker_to_shard": assignment["worker_to_shard"],
         "participants": ordered,
     }
     state.set_decision(decision)
+
+    coord_desc = ", ".join(
+        f"S{c['shard_index']}=node {c['node']} ({c['score']:.2f} MB/s, {len(c['worker_nodes'])}w)"
+        for c in assignment["coordinators"]
+    )
     print(
-        f"Election decided ({len(ordered)}/{total_nodes} participants): "
-        f"leader=node {decision['leader_node']} ({decision['leader_ip']}) "
-        f"score={decision['leader_score']:.2f} MB/s [{decision['leader_cpu']}]",
+        f"Election decided ({len(ordered)}/{total_nodes} participants, strategy={assignment['strategy']}): {coord_desc}",
         flush=True,
     )
 
@@ -379,12 +458,27 @@ def detect_leader_via_github_api(total_nodes: int) -> dict[str, Any] | None:
         for step in job.get("steps") or []:
             if step.get("name") in coord_steps and step.get("status") in ("in_progress", "completed"):
                 if step.get("conclusion") != "skipped":
+                    leader = int(inner)
                     return {
                         "status": "decided",
-                        "leader_node": int(inner),
+                        "strategy": "fastest",
+                        "coordinator_count": 1,
+                        "leader_node": leader,
                         "leader_ip": "",
                         "leader_score": 0.0,
                         "leader_cpu": "unknown",
+                        "coordinators": [
+                            {
+                                "shard_index": 1,
+                                "node": leader,
+                                "ip": "",
+                                "score": 0.0,
+                                "cpu": "unknown",
+                                "worker_nodes": [],
+                                "worker_speed_sum": 0.0,
+                            }
+                        ],
+                        "worker_to_shard": {},
                         "participants": [],
                     }
     return None
@@ -429,7 +523,7 @@ def run_participant_election(
 
 
 def write_summary(decision: dict[str, Any], total_nodes: int) -> None:
-    """Append the 20-VM benchmark leaderboard to GITHUB_STEP_SUMMARY on the coordinator."""
+    """Append the cluster benchmark leaderboard and shard layout to GITHUB_STEP_SUMMARY."""
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
     if not summary_path:
         return
@@ -446,27 +540,146 @@ def write_summary(decision: dict[str, Any], total_nodes: int) -> None:
     worst = min(scores)
     spread = best / worst if worst > 0 else 1.0
 
+    coordinators = decision.get("coordinators") or []
+    worker_to_shard = decision.get("worker_to_shard") or {}
+    coord_by_node = {int(c["node"]): c for c in coordinators}
+    strategy = str(decision.get("strategy") or "fastest")
+    shard_count = int(decision.get("coordinator_count") or len(coordinators) or 1)
+
     lines = [
         "### Coordinator Election Leaderboard",
-        f"- **Selected Coordinator**: `{format_node_job_name(int(decision['leader_node']), total_nodes)}` "
-        f"(`{decision['leader_score']:.2f} MB/s`, `{decision['leader_cpu']}`)",
-        f"- **Participants**: `{len(participants)}/{total_nodes}` | "
+        f"- **Strategy**: `{strategy}` | **Coordinators**: `{shard_count}` | "
+        f"**Participants**: `{len(participants)}/{total_nodes}` | "
         f"**Fastest / Slowest**: `{best:.2f}` / `{worst:.2f} MB/s` (`{spread:.2f}x`)",
-        "",
-        "| Rank | Node | Score (MB/s) | CPU Model | Role |",
-        "|---:|---|---:|---|---|",
     ]
+    if coordinators:
+        for coord in coordinators:
+            label = "Primary" if int(coord["shard_index"]) == 1 else f"Secondary"
+            job_name = format_node_job_name(int(coord["node"]), total_nodes)
+            lines.append(
+                f"- **Shard {coord['shard_index']} ({label})**: `{job_name}` "
+                f"(`{float(coord['score']):.2f} MB/s`, `{coord['cpu']}`) — "
+                f"`{len(coord.get('worker_nodes') or [])}` workers "
+                f"(sum `{float(coord.get('worker_speed_sum') or 0.0):.2f} MB/s`)"
+            )
+    else:
+        lines.append(
+            f"- **Selected Coordinator**: `{format_node_job_name(int(decision['leader_node']), total_nodes)}` "
+            f"(`{float(decision['leader_score']):.2f} MB/s`, `{decision['leader_cpu']}`)"
+        )
+
+    lines.extend(
+        [
+            "",
+            "| Rank | Node | Score (MB/s) | CPU Model | Role |",
+            "|---:|---|---:|---|---|",
+        ]
+    )
     leader_node = int(decision["leader_node"])
     for rank, item in enumerate(participants, start=1):
-        role = "**Coordinator**" if int(item["node"]) == leader_node else "Worker"
+        n_idx = int(item["node"])
+        if n_idx in coord_by_node:
+            s_idx = int(coord_by_node[n_idx]["shard_index"])
+            if shard_count == 1:
+                role_label = "**Coordinator**"
+            elif s_idx == 1:
+                role_label = "**Primary (Shard 1)**"
+            else:
+                role_label = f"**Secondary (Shard {s_idx})**"
+        elif n_idx == leader_node:
+            role_label = "**Coordinator**"
+        else:
+            assigned_shard = worker_to_shard.get(str(n_idx))
+            if shard_count > 1 and assigned_shard is not None:
+                role_label = f"Worker (Shard {assigned_shard})"
+            else:
+                role_label = "Worker"
         lines.append(
-            f"| {rank} | `{format_node_job_name(int(item['node']), total_nodes)}` | "
-            f"`{float(item['score']):.2f}` | `{item['cpu']}` | {role} |"
+            f"| {rank} | `{format_node_job_name(n_idx, total_nodes)}` | "
+            f"`{float(item['score']):.2f}` | `{item['cpu']}` | {role_label} |"
         )
     lines.append("")
 
     with open(summary_path, "a", encoding="utf-8") as fh:
         fh.write("\n".join(lines) + "\n")
+
+
+def resolve_node_outputs(
+    decision: dict[str, Any],
+    node_idx: int,
+    total_nodes: int,
+    prefix: str,
+    self_score: float,
+) -> dict[str, str]:
+    """Compute workflow step outputs for the current node from an election decision."""
+    coordinators = decision.get("coordinators") or []
+    if not coordinators:
+        coordinators = [
+            {
+                "shard_index": 1,
+                "node": int(decision["leader_node"]),
+                "ip": str(decision.get("leader_ip") or ""),
+                "score": float(decision.get("leader_score") or 0.0),
+                "cpu": str(decision.get("leader_cpu") or "unknown"),
+                "worker_nodes": [],
+                "worker_speed_sum": 0.0,
+            }
+        ]
+
+    shard_count = len(coordinators)
+    primary = coordinators[0]
+    primary_node = int(primary["node"])
+    primary_ip = str(primary.get("ip") or decision.get("leader_ip") or "")
+    primary_job_name = format_node_job_name(primary_node, total_nodes)
+
+    coord_by_shard = {int(c["shard_index"]): c for c in coordinators}
+    coord_by_node = {int(c["node"]): c for c in coordinators}
+
+    shard_weights = ",".join(f"{max(0.01, float(c['score'])):.2f}" for c in coordinators)
+    secondary_job_names = ",".join(
+        format_node_job_name(int(c["node"]), total_nodes)
+        for c in coordinators
+        if int(c["shard_index"]) > 1
+    )
+
+    if node_idx in coord_by_node:
+        my_coord = coord_by_node[node_idx]
+        role = "coordinator"
+        shard_index = int(my_coord["shard_index"])
+        is_primary = "true" if shard_index == 1 else "false"
+        assigned_coord_job_name = format_node_job_name(node_idx, total_nodes)
+        assigned_worker_hosts = ",".join(
+            format_node_hostname(prefix, int(w_node), total_nodes)
+            for w_node in (my_coord.get("worker_nodes") or [])
+        )
+    else:
+        role = "worker"
+        shard_index = 0
+        is_primary = "false"
+        worker_to_shard = decision.get("worker_to_shard") or {}
+        assigned_shard = int(worker_to_shard.get(str(node_idx), 1))
+        assigned_coord = coord_by_shard.get(assigned_shard, primary)
+        assigned_coord_job_name = format_node_job_name(int(assigned_coord["node"]), total_nodes)
+        assigned_worker_hosts = ""
+
+    return {
+        "role": role,
+        "is_primary": is_primary,
+        "shard_index": str(shard_index),
+        "shard_count": str(shard_count),
+        "shard_weights": shard_weights,
+        "strategy": str(decision.get("strategy") or "fastest"),
+        "leader_node": str(primary_node),
+        "leader_job_name": primary_job_name,
+        "primary_node": str(primary_node),
+        "primary_ip": primary_ip,
+        "primary_job_name": primary_job_name,
+        "assigned_coord_job_name": assigned_coord_job_name,
+        "assigned_worker_hosts": assigned_worker_hosts,
+        "secondary_job_names": secondary_job_names,
+        "self_score": f"{self_score:.2f}",
+        "leader_score": f"{float(primary.get('score') or 0.0):.2f}",
+    }
 
 
 def main() -> int:
@@ -475,6 +688,8 @@ def main() -> int:
     prefix = os.environ["NODE_PREFIX"]
     port = int(os.environ.get("ELECTION_PORT", os.environ.get("FASTBUILD_PORT", "31264")))
     bench_sec = float(os.environ.get("ELECTION_BENCH_SECONDS", "2.0"))
+    coordinator_count = int(os.environ.get("COORDINATOR_COUNT", "1"))
+    strategy = os.environ.get("COORDINATOR_STRATEGY", "fastest")
 
     cpu_model = detect_cpu_model()
     score = run_cpu_benchmark(duration_sec=bench_sec)
@@ -501,6 +716,8 @@ def main() -> int:
                 prefix=prefix,
                 port=port,
                 state=state,
+                coordinator_count=coordinator_count,
+                strategy=strategy,
             )
         else:
             decision = run_participant_election(
@@ -513,30 +730,38 @@ def main() -> int:
         server.shutdown()
         server.server_close()
 
-    leader_node = int(decision["leader_node"])
-    role = "coordinator" if leader_node == node_idx else "worker"
-    leader_job_name = format_node_job_name(leader_node, total_nodes)
+    outputs = resolve_node_outputs(decision, node_idx, total_nodes, prefix, score)
 
-    if role == "coordinator":
+    if outputs["is_primary"] == "true":
         write_summary(decision, total_nodes)
-        print(
-            f"::notice title=Selected Coordinator::{leader_job_name} "
-            f"({float(decision['leader_score']):.2f} MB/s, {decision.get('leader_cpu', 'unknown')})",
-            flush=True,
-        )
+        coordinators = decision.get("coordinators") or []
+        if len(coordinators) > 1:
+            summary_str = ", ".join(
+                f"Shard {c['shard_index']}: {format_node_job_name(int(c['node']), total_nodes)} "
+                f"({float(c['score']):.2f} MB/s)"
+                for c in coordinators
+            )
+            print(
+                f"::notice title=Selected Coordinators ({outputs['strategy']})::{summary_str}",
+                flush=True,
+            )
+        else:
+            print(
+                f"::notice title=Selected Coordinator::{outputs['primary_job_name']} "
+                f"({float(decision['leader_score']):.2f} MB/s, {decision.get('leader_cpu', 'unknown')})",
+                flush=True,
+            )
 
     gh_output = os.environ.get("GITHUB_OUTPUT")
     if gh_output:
         with open(gh_output, "a", encoding="utf-8") as fh:
-            fh.write(f"role={role}\n")
-            fh.write(f"leader_node={leader_node}\n")
-            fh.write(f"leader_job_name={leader_job_name}\n")
-            fh.write(f"self_score={score:.2f}\n")
-            fh.write(f"leader_score={float(decision['leader_score']):.2f}\n")
+            for key, val in outputs.items():
+                fh.write(f"{key}={val}\n")
 
     print(
-        f"Role assigned: {role} (coordinator is {leader_job_name}, "
-        f"score={float(decision['leader_score']):.2f} MB/s)",
+        f"Role assigned: {outputs['role']} (primary={outputs['is_primary']}, "
+        f"shard={outputs['shard_index']}/{outputs['shard_count']}, "
+        f"strategy={outputs['strategy']}, coord={outputs['assigned_coord_job_name']})",
         flush=True,
     )
     return 0
