@@ -295,18 +295,19 @@ func buildBarrierFreeShardNinja(buildNinja []byte, selectedTargets []string) ([]
     libAlias[out] = fmt.Sprintf("__shard_lib_deps_%d", idx)
   }
 
-  // Rewrite cmake_object_order_depends_target_* edges to reference header-only phony aliases
-  // instead of full .lib outputs.
+  // Rewrite library references in all non-linker edges (including autogen CUSTOM_COMMAND
+  // timestamps and phony aliases) so shards only trigger header/codegen prerequisites.
   var outBuf bytes.Buffer
   outBuf.Grow(len(buildNinja) + 64*1024)
 
   for _, stmt := range statements {
-    if strings.HasPrefix(stmt.logical, "build cmake_object_order_depends_target_") {
+    if strings.HasPrefix(stmt.logical, "build ") {
       edge, ok := parseNinjaBuildEdge(stmt.logical)
-      if ok && edge.rule == "phony" {
-        rewritten := rewriteOrderDependsEdge(edge, libAlias)
-        outBuf.WriteString(rewritten)
-        continue
+      if ok && !isLibraryLinkerRule(edge.rule) && !isExecutableLinkerRule(edge.rule) {
+        if rewritten, changed := rewriteNonLinkerEdge(edge, libAlias); changed {
+          outBuf.WriteString(rewritten)
+          continue
+        }
       }
     }
     outBuf.WriteString(stmt.raw)
@@ -379,14 +380,24 @@ func buildBarrierFreeShardNinja(buildNinja []byte, selectedTargets []string) ([]
   return outBuf.Bytes(), len(libKeys)
 }
 
-func rewriteOrderDependsEdge(edge ninjaEdge, libAlias map[string]string) string {
-  mapList := func(tokens []string) []string {
+func isExecutableLinkerRule(rule string) bool {
+  return strings.HasPrefix(rule, "CXX_EXECUTABLE_LINKER__") ||
+    strings.HasPrefix(rule, "C_EXECUTABLE_LINKER__")
+}
+
+func rewriteNonLinkerEdge(edge ninjaEdge, libAlias map[string]string) (string, bool) {
+  changed := false
+  mapList := func(tokens []string, allowRewrite bool) []string {
+    if !allowRewrite {
+      return tokens
+    }
     seen := make(map[string]struct{}, len(tokens))
     var res []string
     for _, tok := range tokens {
       mapped := tok
       if alias, ok := libAlias[tok]; ok {
         mapped = alias
+        changed = true
       }
       if _, dup := seen[mapped]; dup {
         continue
@@ -395,6 +406,13 @@ func rewriteOrderDependsEdge(edge ninjaEdge, libAlias map[string]string) string 
       res = append(res, mapped)
     }
     return res
+  }
+
+  inputs := mapList(edge.inputs, edge.rule == "phony")
+  implicits := mapList(edge.implicitI, true)
+  orderOnly := mapList(edge.orderOnly, true)
+  if !changed {
+    return "", false
   }
 
   var b strings.Builder
@@ -407,25 +425,22 @@ func rewriteOrderDependsEdge(edge ninjaEdge, libAlias map[string]string) string 
   b.WriteString(": ")
   b.WriteString(edge.rule)
 
-  inputs := mapList(edge.inputs)
   if len(inputs) > 0 {
     b.WriteString(" ")
     b.WriteString(strings.Join(inputs, " "))
   }
 
-  implicits := mapList(edge.implicitI)
   if len(implicits) > 0 {
     b.WriteString(" | ")
     b.WriteString(strings.Join(implicits, " "))
   }
 
-  orderOnly := mapList(edge.orderOnly)
   if len(orderOnly) > 0 {
     b.WriteString(" || ")
     b.WriteString(strings.Join(orderOnly, " "))
   }
   b.WriteString("\n")
-  return b.String()
+  return b.String(), true
 }
 
 type ninjaStatement struct {

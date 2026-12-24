@@ -92,6 +92,9 @@ build muse/global.obj: CXX_COMPILER__muse_global_RelWithDebInfo ../muse/global.c
 
 build muse/muse_global.lib: CXX_STATIC_LIBRARY_LINKER__muse_global_RelWithDebInfo muse/global.obj || muse/generated.h
 
+build appshell_autogen/timestamp: CUSTOM_COMMAND | muse/muse_global.lib
+  COMMAND = cmd.exe /C "moc"
+
 build cmake_object_order_depends_target_appshell: phony || $
   appshell_autogen/timestamp $
   muse/muse_global.lib
@@ -108,8 +111,16 @@ build src/appshell/appshell.lib: CXX_STATIC_LIBRARY_LINKER__appshell_RelWithDebI
     t.Fatalf("expected 2 rewritten libraries, got %d", rewritten)
   }
 
-  // appshell's order-only depends must no longer pull in muse/muse_global.lib.
+  // Both appshell_autogen/timestamp and order-only depends must no longer pull in muse/muse_global.lib.
   for _, line := range strings.Split(out, "\n") {
+    if strings.HasPrefix(line, "build appshell_autogen/timestamp:") {
+      if strings.Contains(line, "muse/muse_global.lib") {
+        t.Fatalf("autogen timestamp still references muse/muse_global.lib:\n%s", line)
+      }
+      if !strings.Contains(line, "__shard_lib_deps_0") {
+        t.Fatalf("autogen timestamp missing synthetic lib alias:\n%s", line)
+      }
+    }
     if strings.HasPrefix(line, "build cmake_object_order_depends_target_appshell:") {
       if strings.Contains(line, "muse/muse_global.lib") {
         t.Fatalf("appshell order depends still references muse/muse_global.lib:\n%s", line)
@@ -121,6 +132,9 @@ build src/appshell/appshell.lib: CXX_STATIC_LIBRARY_LINKER__appshell_RelWithDebI
         t.Fatalf("appshell order depends missing synthetic lib alias:\n%s", line)
       }
     }
+  }
+  if !strings.Contains(out, "  COMMAND = cmd.exe /C \"moc\"") {
+    t.Fatalf("lost indented COMMAND binding on CUSTOM_COMMAND edge:\n%s", out)
   }
 
   // Synthetic alias for muse_global.lib must preserve both autogen order dep and muse/generated.h,
