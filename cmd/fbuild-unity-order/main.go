@@ -1684,9 +1684,9 @@ func buildShardPlan(
 
   loads := make([]float64, shardCount)
   if nonLibObjCount > 0 {
-    // Non-Library OBJECT targets are mostly tiny Qt QML *_init / *_resources_*
-    // wrappers (~0.16s CPU each vs ~0.6s for full unity library objects).
-    loads[0] = float64(nonLibObjCount)
+    // Primary runs both non-library OBJECT targets (~195) and app-level QML/autogen Execs;
+    // weighting at 1.6x keeps Primary and Secondary Phase 1 wall times balanced.
+    loads[0] = float64(nonLibObjCount) * 1.6
   }
 
   ownerShard := make(map[string]int, len(libOrder))

@@ -301,11 +301,6 @@ jobs:
       matrix:
         node: ${{ fromJSON(needs.prepare.outputs.node_matrix) }}
     steps:
-      - name: Checkout ci repo
-        uses: actions/checkout@v7
-        with:
-          path: _ci
-
       - name: Connect to Tailscale
         if: needs.prepare.outputs.dist_enabled == 'true'
         uses: tailscale/github-action@v4
@@ -328,6 +323,16 @@ jobs:
           ELECTION_BENCH_SECONDS: "0.25"
         run: |
           set -euo pipefail
+
+          # Fetch CI repo scripts (~50 KB) via tarball instead of actions/checkout (~6s saved per node).
+          rm -rf _ci
+          mkdir -p _ci
+          if ! curl -fsSL "https://codeload.github.com/${GITHUB_REPOSITORY}/tar.gz/${GITHUB_SHA}" \
+            | /c/Windows/System32/tar.exe -xzf - --strip-components=1 -C _ci; then
+            curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" \
+              "https://api.github.com/repos/${GITHUB_REPOSITORY}/tarball/${GITHUB_SHA}" \
+              | /c/Windows/System32/tar.exe -xzf - --strip-components=1 -C _ci
+          fi
 
           if [ "$DIST_ENABLED" != "true" ]; then
             {
@@ -547,7 +552,8 @@ jobs:
 
           TOOLS_HASH=$((
             find _ci/cmd -type f | LC_ALL=C sort | xargs sha256sum
-            sha256sum _ci/go.mod _ci/go.sum
+            sha256sum _ci/go.mod
+            if [ -f _ci/go.sum ]; then sha256sum _ci/go.sum; fi
             echo "fastbuild=${FASTBUILD_VERSION}"
           ) | sha256sum | cut -c1-16)
 
@@ -586,6 +592,17 @@ jobs:
           if [ -n "$MUSE_DEPS_SHA" ]; then
             download_tarball "musescore/muse_deps" "$MUSE_DEPS_SHA" "$SUB_DEPS" &
             PID_DEPS=$!
+          fi
+
+          # 1b) Speculatively extract cached CMake skeleton.tar into build.release while tarballs download.
+          PID_SKEL=""
+          if [ -f "${SKELETON_POSIX}/skeleton.tar" ]; then
+            (
+              rm -rf build.release
+              mkdir -p build.release
+              "$TAR_EXE" -xf "$(cygpath -w "${SKELETON_POSIX}/skeleton.tar")" -C build.release
+            ) &
+            PID_SKEL=$!
           fi
 
           # 2) Prepare Go helpers, FASTBuild, and PortableApps launcher (cached in META_CACHE_DIR/tools).
@@ -761,6 +778,9 @@ jobs:
             mv "$SUB_DEPS" muse_deps
           fi
           wait "$PID_TOOLS"
+          if [ -n "$PID_SKEL" ]; then
+            wait "$PID_SKEL" || true
+          fi
           if [ -n "$PID_WORKERS" ]; then
             wait "$PID_WORKERS"
           fi
@@ -818,6 +838,14 @@ jobs:
           if [ -f "$TOOLS_FLAG" ]; then
             TOOLS_UPDATED="true"
           fi
+          SKELETON_PRE_EXTRACTED="false"
+          if [ -n "$PID_SKEL" ] && [ -f "build.release/fbuild.bff" ]; then
+            SKELETON_PRE_EXTRACTED="true"
+          fi
+          SF_VERSION_BEFORE=""
+          if [ -f "share/sound/SF_VERSION" ]; then
+            SF_VERSION_BEFORE=$(tr -d '\r\n' < "share/sound/SF_VERSION")
+          fi
 
           if [ "$IS_PRIMARY" = "true" ] && [ -f "./tools/translations/run_lupdate.sh" ]; then
             PATH="${QT_BIN_POSIX}:${PATH}" bash ./tools/translations/run_lupdate.sh
@@ -845,6 +873,8 @@ jobs:
             echo "LRELEASE_VERSION=${LRELEASE_VERSION}"
             echo "FBUILD_COUNT_BEFORE=${FBUILD_BEFORE}"
             echo "TOOLS_UPDATED=${TOOLS_UPDATED}"
+            echo "SKELETON_PRE_EXTRACTED=${SKELETON_PRE_EXTRACTED}"
+            echo "SF_VERSION_BEFORE=${SF_VERSION_BEFORE}"
           } >> "$GITHUB_ENV"
 
       - name: Configure and build with FASTBuild
@@ -861,26 +891,37 @@ jobs:
           QT_VERSION: ${{ needs.prepare.outputs.qt_version }}
           QT_MODULES_HASH: ${{ needs.prepare.outputs.qt_modules_hash }}
         run: |
+          SET VCVARS_BAT=%CMAKE_SKELETON_DIR%\vcvars-env.bat
+          SET VCVARS_HIT=false
+          IF EXIST "%VCVARS_BAT%" CALL "%VCVARS_BAT%" && SET VCVARS_HIT=true
+          IF "%VCVARS_HIT%"=="true" GOTO AFTER_VCVARS
+
+          python3 "%RUNNER_TEMP%\cmake_skeleton_cache.py" --mode dump-env --env-file "%RUNNER_TEMP%\env-before.json"
           SET VC_TOOLS_COMPONENT=Microsoft.VisualStudio.Component.VC.Tools.x86.x64
           SET VSWHERE="C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
           FOR /f "usebackq tokens=*" %%i in (`%VSWHERE% -latest -products * -requires %VC_TOOLS_COMPONENT% -property installationPath`) do (
             SET VS_INSTALL_DIR=%%i
           )
-          ECHO VS_INSTALL_DIR: %VS_INSTALL_DIR%
           CALL "%VS_INSTALL_DIR%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
 
           SET LLD_LINK_PATH=
           IF EXIST "C:\Program Files\LLVM\bin\lld-link.exe" SET LLD_LINK_PATH=C:/Program Files/LLVM/bin/lld-link.exe
           IF NOT DEFINED LLD_LINK_PATH IF EXIST "%VS_INSTALL_DIR%\VC\Tools\Llvm\x64\bin\lld-link.exe" SET LLD_LINK_PATH=%VS_INSTALL_DIR:\=/%/VC/Tools/Llvm/x64/bin/lld-link.exe
-          SET LLD_LINK_ARG=
-          IF DEFINED LLD_LINK_PATH SET LLD_LINK_ARG="-DCMAKE_LINKER=%LLD_LINK_PATH%"
-          IF DEFINED LLD_LINK_PATH ECHO Linker: lld-link %LLD_LINK_PATH%
-          IF NOT DEFINED LLD_LINK_PATH ECHO Linker: MSVC link.exe
 
           SET CMAKE_VER=
           FOR /f "usebackq tokens=3" %%v in (`cmake --version`) do IF NOT DEFINED CMAKE_VER SET CMAKE_VER=%%v
+
+          IF "%IS_PRIMARY%"=="true" (
+            python3 "%RUNNER_TEMP%\cmake_skeleton_cache.py" --mode save-vcvars --env-file "%RUNNER_TEMP%\env-before.json" --out-bat "%VCVARS_BAT%" --vs-dir "%VS_INSTALL_DIR%" --linker "%LLD_LINK_PATH%" --cmake-ver "%CMAKE_VER%" && ECHO true> "%RUNNER_TEMP%\vcvars-updated.flag"
+          )
+
+          :AFTER_VCVARS
+          SET LLD_LINK_ARG=
+          IF DEFINED LLD_LINK_PATH SET LLD_LINK_ARG="-DCMAKE_LINKER=%LLD_LINK_PATH%"
+          ECHO VS_INSTALL_DIR: %VS_INSTALL_DIR% (vcvars_cache=%VCVARS_HIT%)
+          IF DEFINED LLD_LINK_PATH ECHO Linker: lld-link %LLD_LINK_PATH%
+          IF NOT DEFINED LLD_LINK_PATH ECHO Linker: MSVC link.exe
           ECHO CMake: %CMAKE_VER%
-          FBuild.exe -version
           ECHO Shard: %SHARD_INDEX%/%SHARD_COUNT% (primary=%IS_PRIMARY%, weights=%SHARD_WEIGHTS%)
           ECHO FASTBUILD_WORKERS: %FASTBUILD_WORKERS%
 
@@ -889,8 +930,10 @@ jobs:
           )
           ECHO CMake config hash: %CMAKE_CONFIG_HASH%
 
-          SET SF_RESTORE_ARG=
-          IF "%IS_PRIMARY%"=="true" SET SF_RESTORE_ARG=--restore-soundfont
+          SET PRIMARY_RESTORE_ARGS=
+          IF "%IS_PRIMARY%"=="true" SET PRIMARY_RESTORE_ARGS=--restore-soundfont --restore-install
+          SET PRE_EXTRACTED_ARG=
+          IF "%SKELETON_PRE_EXTRACTED%"=="true" SET PRE_EXTRACTED_ARG=--pre-extracted
 
           SET CMAKE_CACHE_HIT=false
           python3 "%RUNNER_TEMP%\cmake_skeleton_cache.py" ^
@@ -902,7 +945,9 @@ jobs:
             --revision "%MUSESCORE_REVISION%" ^
             --msvc-extra "%RUNNER_TEMP%\msvc-extra-files.txt" ^
             --soundfont-dir share\sound ^
-            %SF_RESTORE_ARG% && SET CMAKE_CACHE_HIT=true
+            --install-dir build.install ^
+            %PRIMARY_RESTORE_ARGS% ^
+            %PRE_EXTRACTED_ARG% && SET CMAKE_CACHE_HIT=true
 
           IF NOT EXIST "%RUNNER_TEMP%\msvc-extra-files.txt" (
             python3 "%RUNNER_TEMP%\resolve_msvc_extra_files.py" "%RUNNER_TEMP%\msvc-extra-files.txt" || exit /b 1
@@ -910,7 +955,7 @@ jobs:
 
           IF "%CMAKE_CACHE_HIT%"=="true" GOTO AFTER_CMAKE
 
-          mkdir build.release
+          IF NOT EXIST build.release mkdir build.release
           cd build.release
 
           REM Define CMAKE_UNITY_BUILD=OFF so the FASTBuild generator enables per-target UNITY_BUILD ON modules while keeping third-party targets non-unity.
@@ -954,7 +999,9 @@ jobs:
               --build-number "%BUILD_NUMBER%" ^
               --revision "%MUSESCORE_REVISION%" ^
               --msvc-extra "%RUNNER_TEMP%\msvc-extra-files.txt" ^
-              --soundfont-dir share\sound && ECHO true> "%RUNNER_TEMP%\cmake-skeleton-updated.flag"
+              --soundfont-dir share\sound ^
+              --sf-version-before "%SF_VERSION_BEFORE%" ^
+              --install-dir build.install && ECHO true> "%RUNNER_TEMP%\cmake-skeleton-updated.flag"
           )
 
           :AFTER_CMAKE
@@ -1121,6 +1168,10 @@ jobs:
         if: steps.elect.outputs.is_primary == 'true' && needs.prepare.outputs.is_warmup != 'true'
         shell: cmd
         run: |
+          IF NOT EXIST build.install\App\AppInfo\appinfo.ini (
+            ECHO ::error::Missing build.install\App\AppInfo\appinfo.ini; aborting before PortableApps launcher generator
+            exit /b 1
+          )
           CALL "%TOOLS_CACHE_DIR%\portableappslauncher\Launcher\PortableApps.comLauncherGenerator.exe" %CD%\build.install || exit /b 1
           dir /b build.install\*.exe || exit /b 1
 
@@ -1198,6 +1249,10 @@ jobs:
           if [ -f "${RUNNER_TEMP}/cmake-skeleton-updated.flag" ]; then
             CMAKE_SKELETON_UPDATED="true"
           fi
+          VCVARS_UPDATED="false"
+          if [ -f "${RUNNER_TEMP}/vcvars-updated.flag" ]; then
+            VCVARS_UPDATED="true"
+          fi
           LRELEASE_SAVED="0"
           if [ -f "${RUNNER_TEMP}/lrelease-save.log" ]; then
             LRELEASE_SAVED=$(sed -nE 's/^LRELEASE_SAVED=([0-9]+).*/\1/p' "${RUNNER_TEMP}/lrelease-save.log" | tail -n 1 | tr -d '\r')
@@ -1208,12 +1263,12 @@ jobs:
 
           SAVE_META="false"
           if [ "$QMLCACHE_FILES" -gt 0 ] || [ "$AUTOGEN_FILES" -gt 0 ] || [ "$LRELEASE_FILES" -gt 0 ] || [ "$SKELETON_PRESENT" = "true" ]; then
-            if [ -z "$RESTORED_META" ] || [ "$QML_MISSES" -gt 0 ] || [ "$AUTOGEN_MISSES" -gt 0 ] || [ "${TOOLS_UPDATED:-false}" = "true" ] || [ "$CMAKE_SKELETON_UPDATED" = "true" ] || [ "$LRELEASE_SAVED" -gt 0 ]; then
+            if [ -z "$RESTORED_META" ] || [ "$QML_MISSES" -gt 0 ] || [ "$AUTOGEN_MISSES" -gt 0 ] || [ "${TOOLS_UPDATED:-false}" = "true" ] || [ "$CMAKE_SKELETON_UPDATED" = "true" ] || [ "$VCVARS_UPDATED" = "true" ] || [ "$LRELEASE_SAVED" -gt 0 ]; then
               SAVE_META="true"
             fi
           fi
 
-          echo "Cache save decisions: save_fbuild=${SAVE_FBUILD}, save_meta=${SAVE_META} (qml_misses=${QML_MISSES}, autogen_misses=${AUTOGEN_MISSES}, tools_updated=${TOOLS_UPDATED:-false}, skeleton_updated=${CMAKE_SKELETON_UPDATED}, lrelease_saved=${LRELEASE_SAVED})"
+          echo "Cache save decisions: save_fbuild=${SAVE_FBUILD}, save_meta=${SAVE_META} (qml_misses=${QML_MISSES}, autogen_misses=${AUTOGEN_MISSES}, tools_updated=${TOOLS_UPDATED:-false}, skeleton_updated=${CMAKE_SKELETON_UPDATED}, vcvars_updated=${VCVARS_UPDATED}, lrelease_saved=${LRELEASE_SAVED})"
 
           {
             echo "### Build Summary"

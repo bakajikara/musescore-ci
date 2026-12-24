@@ -43,27 +43,42 @@ class TestCMakeSkeletonCache(unittest.TestCase):
             h4 = cmake_skeleton_cache.compute_cmake_config_hash(tmp, ["qt=6.11.2"])
             self.assertNotEqual(h3, h4)
 
-    def test_save_and_restore_patches_build_number_revision_and_soundfont(self) -> None:
+            # Generated run_lupdate placeholder .ts files MUST NOT change the hash so Primary and Secondaries match.
+            os.makedirs(os.path.join(tmp, "share", "locale"), exist_ok=True)
+            with open(os.path.join(tmp, "share", "locale", "musescore_en@placeholder.ts"), "w", encoding="utf-8") as fh:
+                fh.write("<TS/>\n")
+            h5 = cmake_skeleton_cache.compute_cmake_config_hash(tmp, ["qt=6.11.2"])
+            self.assertEqual(h4, h5)
+
+    def test_save_and_restore_patches_build_number_revision_and_install_extras(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             build1 = os.path.join(tmp, "build1")
             build2 = os.path.join(tmp, "build2")
+            install1 = os.path.join(tmp, "install1")
+            install2 = os.path.join(tmp, "install2")
             cache_dir = os.path.join(tmp, "cache")
             sf_src = os.path.join(tmp, "sf_src")
             sf_dst = os.path.join(tmp, "sf_dst")
             os.makedirs(build1)
+            os.makedirs(os.path.join(install1, "App", "AppInfo"))
             os.makedirs(sf_src)
 
             with open(os.path.join(build1, "config.h"), "w", encoding="utf-8") as fh:
                 fh.write('#define BN "261224170"\n#define REV "08a6ff7"\n')
             with open(os.path.join(build1, "fbuild.bff"), "w", encoding="utf-8") as fh:
                 fh.write("Alias( 'all' ) { .Targets = {} }\n")
+            with open(os.path.join(install1, "App", "AppInfo", "appinfo.ini"), "w", encoding="utf-8") as fh:
+                fh.write("DisplayVersion=4.7.0.261224170 (08a6ff7)\n")
             extra_in = os.path.join(tmp, "msvc.txt")
             with open(extra_in, "w", encoding="utf-8") as fh:
                 fh.write("c1xx.dll\n")
+            with open(os.path.join(sf_src, "SF_VERSION"), "w", encoding="utf-8") as fh:
+                fh.write("0.4\n")
             with open(os.path.join(sf_src, "MS Basic.sf3"), "wb") as fh:
                 fh.write(b"SOUNDFONT_DATA")
 
-            cmake_skeleton_cache.save_skeleton(
+            # Unchanged SF_VERSION skips copying the large SoundFont into cache_dir.
+            meta = cmake_skeleton_cache.save_skeleton(
                 build_dir=build1,
                 cache_dir=cache_dir,
                 config_hash="abc1234567890def",
@@ -71,7 +86,11 @@ class TestCMakeSkeletonCache(unittest.TestCase):
                 revision="08a6ff7",
                 msvc_extra_path=extra_in,
                 soundfont_dir=sf_src,
+                sf_version_before="0.4",
+                install_dir=install1,
             )
+            self.assertEqual(meta["soundfont_files"], [])
+            self.assertEqual(meta["install_files"], ["App/AppInfo/appinfo.ini"])
 
             extra_out = os.path.join(tmp, "restored_msvc.txt")
             hit = cmake_skeleton_cache.restore_skeleton(
@@ -83,6 +102,8 @@ class TestCMakeSkeletonCache(unittest.TestCase):
                 msvc_extra_out=extra_out,
                 soundfont_dest=sf_dst,
                 restore_soundfont=True,
+                install_dest=install2,
+                restore_install=True,
             )
             self.assertTrue(hit)
 
@@ -92,20 +113,28 @@ class TestCMakeSkeletonCache(unittest.TestCase):
             self.assertIn("deadbee", cfg)
             self.assertNotIn("261224170", cfg)
 
+            with open(os.path.join(install2, "App", "AppInfo", "appinfo.ini"), "r", encoding="utf-8") as fh:
+                appinfo = fh.read()
+            self.assertEqual(appinfo.strip(), "DisplayVersion=4.7.0.261224185 (deadbee)")
+
             with open(extra_out, "r", encoding="utf-8") as fh:
                 self.assertEqual(fh.read().strip(), "c1xx.dll")
-            with open(os.path.join(sf_dst, "MS Basic.sf3"), "rb") as fh:
-                self.assertEqual(fh.read(), b"SOUNDFONT_DATA")
 
-            # Mismatched hash must cleanly miss.
+            # Pre-extracted hit reuses existing build2; mismatched pre-extracted wipes stale dir.
+            stale_dir = os.path.join(tmp, "stale_pre")
+            os.makedirs(stale_dir)
+            with open(os.path.join(stale_dir, "fbuild.bff"), "w", encoding="utf-8") as fh:
+                fh.write("stale\n")
             miss = cmake_skeleton_cache.restore_skeleton(
-                build_dir=os.path.join(tmp, "build3"),
+                build_dir=stale_dir,
                 cache_dir=cache_dir,
                 expected_hash="different_hash00",
                 new_build_number="261224185",
                 new_revision="deadbee",
+                pre_extracted=True,
             )
             self.assertFalse(miss)
+            self.assertFalse(os.path.exists(stale_dir))
 
     def test_save_lrelease_pending(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -120,6 +149,33 @@ class TestCMakeSkeletonCache(unittest.TestCase):
             self.assertEqual(saved, 1)
             with open(os.path.join(cache_dir, "k123.qm"), "rb") as fh:
                 self.assertEqual(fh.read(), b"QM_BINARY")
+
+    def test_save_vcvars_bat_records_incremental_path_and_new_vars(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            before_file = os.path.join(tmp, "before.json")
+            out_bat = os.path.join(tmp, "vcvars-env.bat")
+            orig_path = os.environ.get("PATH", "")
+            cmake_skeleton_cache.dump_env(before_file)
+            os.environ["PATH"] = "/msvc/bin;" + orig_path
+            os.environ["TEST_VC_INCLUDE"] = "C:\\VC\\Include"
+            try:
+                changed = cmake_skeleton_cache.save_vcvars_bat(
+                    before_env_file=before_file,
+                    out_bat=out_bat,
+                    vs_dir="C:\\VS\\18",
+                    linker_path="C:/LLVM/lld-link.exe",
+                    cmake_ver="4.5.0",
+                )
+            finally:
+                os.environ["PATH"] = orig_path
+                os.environ.pop("TEST_VC_INCLUDE", None)
+
+            self.assertGreaterEqual(changed, 2)
+            with open(out_bat, "r", encoding="utf-8") as fh:
+                content = fh.read()
+            self.assertIn('SET "PATH=/msvc/bin;%PATH%"', content)
+            self.assertIn('SET "TEST_VC_INCLUDE=C:\\VC\\Include"', content)
+            self.assertIn('SET "LLD_LINK_PATH=C:/LLVM/lld-link.exe"', content)
 
 
 if __name__ == "__main__":
