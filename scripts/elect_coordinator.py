@@ -409,7 +409,7 @@ def run_referee_election(
     scores: dict[int, dict[str, Any]] = {int(self_entry["node"]): self_entry}
     start = time.time()
     first_peer_time: float | None = None
-    quorum = min(total_nodes, max(coordinator_count + 3, (total_nodes * 3) // 5))
+    quorum = min(total_nodes, max(coordinator_count + 4, (total_nodes * 3) // 5))
 
     while True:
         now = time.time()
@@ -419,9 +419,9 @@ def run_referee_election(
             break
         if first_peer_time is not None:
             since_first = now - first_peer_time
-            if since_first >= collect_window_sec:
-                break
             if len(scores) >= quorum and since_first >= 0.4:
+                break
+            if since_first >= 5.0 and len(scores) >= coordinator_count:
                 break
 
         _, peers = get_tailscale_peers(prefix)
@@ -765,7 +765,13 @@ def resolve_node_outputs(
     coord_by_shard = {int(c["shard_index"]): c for c in coordinators}
     coord_by_node = {int(c["node"]): c for c in coordinators}
 
-    shard_weights = ",".join(f"{max(0.01, float(c['score'])):.2f}" for c in coordinators)
+    raw_scores = [max(0.01, float(c["score"])) for c in coordinators]
+    sorted_scores = sorted(raw_scores)
+    median_score = sorted_scores[len(sorted_scores) // 2]
+    min_w = median_score * 0.85
+    max_w = median_score * 1.15
+    clamped_scores = [min(max_w, max(min_w, s)) for s in raw_scores]
+    shard_weights = ",".join(f"{w:.2f}" for w in clamped_scores)
     secondary_job_names = ",".join(
         format_node_job_name(int(c["node"]), total_nodes)
         for c in coordinators

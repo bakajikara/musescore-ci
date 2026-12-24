@@ -134,7 +134,8 @@ class TestElectCoordinator(unittest.TestCase):
         self.assertEqual(p_out["is_primary"], "true")
         self.assertEqual(p_out["shard_index"], "1")
         self.assertEqual(p_out["shard_count"], "3")
-        self.assertEqual(p_out["shard_weights"], "18.20,13.00,12.80")
+        # Median of [18.2, 13.0, 12.8] is 13.0 -> 18.2 clamps to +15% (14.95).
+        self.assertEqual(p_out["shard_weights"], "14.95,13.00,12.80")
         self.assertEqual(p_out["secondary_job_names"], "node (02/20),node (03/20)")
 
         s2_out = elect_coordinator.resolve_node_outputs(decision, 2, 20, "fbn-99-1-", 13.0)
