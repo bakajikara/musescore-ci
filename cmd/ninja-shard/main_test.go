@@ -29,11 +29,15 @@ func TestExtractShardableObjectsExcludesQmlDepsAndUnityQmlCache(t *testing.T) {
     "build src/engraving/engraving.lib: CXX_STATIC_LIBRARY_LINKER__engraving_RelWithDebInfo src/engraving/CMakeFiles/engraving.dir/Unity/unity_0_cxx.cxx.obj",
   }, "\n")
 
-  got, excludedQml := extractShardableObjects([]byte(sample))
+  gotObjs, excludedQml := extractShardableObjects([]byte(sample))
   if excludedQml != 4 {
-    t.Fatalf("expected 4 excluded qml/rcc targets, got %d (kept: %v)", excludedQml, got)
+    t.Fatalf("expected 4 excluded qml/rcc targets, got %d (kept: %v)", excludedQml, gotObjs)
   }
 
+  var got []string
+  for _, o := range gotObjs {
+    got = append(got, o.target)
+  }
   want := []string{
     "src/engraving/CMakeFiles/engraving.dir/Unity/unity_0_cxx.cxx.obj",
     "thirdparty/zlib/CMakeFiles/z.dir/adler32.c.obj",
@@ -43,23 +47,36 @@ func TestExtractShardableObjectsExcludesQmlDepsAndUnityQmlCache(t *testing.T) {
   }
 }
 
-func TestSelectShardTargetsCoversAllDisjointly(t *testing.T) {
-  targets := []string{"a.obj", "b.obj", "c.obj", "d.obj", "e.obj", "f.obj", "g.obj"}
+func TestSelectBalancedShardTargetsBalancesWeights(t *testing.T) {
+  objs := []weightedObject{
+    {target: "heavy1.obj", weight: 100},
+    {target: "heavy2.obj", weight: 100},
+    {target: "med1.obj", weight: 50},
+    {target: "med2.obj", weight: 50},
+    {target: "small1.obj", weight: 25},
+    {target: "small2.obj", weight: 25},
+  }
   seen := make(map[string]int)
 
-  for shard := 0; shard < 4; shard++ {
-    part := selectShardTargets(targets, shard, 4)
+  for shard := 0; shard < 2; shard++ {
+    part, shardWeight, totalWeight := selectBalancedShardTargets(objs, shard, 2)
+    if totalWeight != 350 {
+      t.Fatalf("expected total weight 350, got %d", totalWeight)
+    }
+    if shardWeight != 175 {
+      t.Fatalf("expected perfectly balanced shard %d weight 175, got %d", shard, shardWeight)
+    }
     for _, item := range part {
       seen[item]++
     }
   }
 
-  if len(seen) != len(targets) {
-    t.Fatalf("expected %d unique targets across shards, got %d", len(targets), len(seen))
+  if len(seen) != len(objs) {
+    t.Fatalf("expected %d unique targets across shards, got %d", len(objs), len(seen))
   }
-  for _, item := range targets {
-    if seen[item] != 1 {
-      t.Fatalf("target %s appeared %d times across shards", item, seen[item])
+  for _, item := range objs {
+    if seen[item.target] != 1 {
+      t.Fatalf("target %s appeared %d times across shards", item.target, seen[item.target])
     }
   }
 }

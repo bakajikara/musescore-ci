@@ -60,6 +60,11 @@ func loadShardConfig() (shardConfig, error) {
   }, nil
 }
 
+type weightedObject struct {
+  target string
+  weight int64
+}
+
 func executeShard(cfg shardConfig, args []string) int {
   cwd, _ := os.Getwd()
   if shouldPassthrough(args, cwd) {
@@ -81,7 +86,7 @@ func executeShard(cfg shardConfig, args []string) int {
     return runCmd(cfg.realNinja, args)
   }
 
-  selected := selectShardTargets(allObjs, cfg.shardIndex, cfg.shardCount)
+  selected, shardWeight, totalWeight := selectBalancedShardTargets(allObjs, cfg.shardIndex, cfg.shardCount)
   if len(selected) == 0 {
     return 0
   }
@@ -94,11 +99,13 @@ func executeShard(cfg shardConfig, args []string) int {
   }
 
   fmt.Printf(
-    "ninja-shard [%d/%d]: compiling %d / %d C/C++ object targets (excluded %d qml/rcc targets, rewrote %d library barriers)\n",
+    "ninja-shard [%d/%d]: compiling %d / %d C/C++ object targets (weight %.1f / %.1f MB, excluded %d qml/rcc targets, rewrote %d library barriers)\n",
     cfg.shardIndex+1,
     cfg.shardCount,
     len(selected),
     len(allObjs),
+    float64(shardWeight)/(1024*1024),
+    float64(totalWeight)/(1024*1024),
     excludedQml,
     rewrittenLibs,
   )
@@ -148,9 +155,9 @@ func isInstallInvocation(args []string) bool {
   return false
 }
 
-func extractShardableObjects(buildNinja []byte) ([]string, int) {
+func extractShardableObjects(buildNinja []byte) ([]weightedObject, int) {
   statements := splitNinjaStatements(string(buildNinja))
-  var targets []string
+  var targets []weightedObject
   excludedQml := 0
 
   for _, stmt := range statements {
@@ -163,17 +170,72 @@ func extractShardableObjects(buildNinja []byte) ([]string, int) {
     }
 
     edgeDependsOnQmlCache := edgeHasQmlCacheDep(edge)
+    weight := estimateCompileWeight(edge.inputs)
     for _, out := range edge.outputs {
       if edgeDependsOnQmlCache || isExcludedQmlOrRccTarget(out) {
         excludedQml++
         continue
       }
-      targets = append(targets, out)
+      targets = append(targets, weightedObject{
+        target: out,
+        weight: weight,
+      })
     }
   }
 
-  sort.Strings(targets)
+  sort.Slice(targets, func(i int, j int) bool {
+    return targets[i].target < targets[j].target
+  })
   return targets, excludedQml
+}
+
+func estimateCompileWeight(inputs []string) int64 {
+  var total int64
+  for _, tok := range inputs {
+    path := unescapeNinjaToken(tok)
+    lower := strings.ToLower(strings.ReplaceAll(path, "\\", "/"))
+    if strings.Contains(lower, "/unity/") {
+      unityWeight := estimateUnityFileWeight(path)
+      if unityWeight > 0 {
+        total += unityWeight
+        continue
+      }
+    }
+    if info, err := os.Stat(path); err == nil && !info.IsDir() {
+      total += info.Size()
+    }
+  }
+  if total <= 0 {
+    return 1024
+  }
+  return total
+}
+
+func estimateUnityFileWeight(unityPath string) int64 {
+  data, err := os.ReadFile(unityPath)
+  if err != nil {
+    return 0
+  }
+  var total int64
+  for _, line := range strings.Split(string(data), "\n") {
+    trimmed := strings.TrimSpace(line)
+    if !strings.HasPrefix(trimmed, "#include") {
+      continue
+    }
+    start := strings.IndexByte(trimmed, '"')
+    if start < 0 {
+      continue
+    }
+    end := strings.IndexByte(trimmed[start+1:], '"')
+    if end <= 0 {
+      continue
+    }
+    incPath := trimmed[start+1 : start+1+end]
+    if info, err := os.Stat(incPath); err == nil && !info.IsDir() {
+      total += info.Size()
+    }
+  }
+  return total
 }
 
 func edgeHasQmlCacheDep(edge ninjaEdge) bool {
@@ -259,14 +321,37 @@ func isObjectPath(token string) bool {
   return strings.HasSuffix(lower, ".obj") || strings.HasSuffix(lower, ".o")
 }
 
-func selectShardTargets(targets []string, shardIndex int, shardCount int) []string {
+// selectBalancedShardTargets assigns objects to shards using Longest Processing Time first
+// so that heavy Unity translation units are evenly balanced across all workers.
+func selectBalancedShardTargets(objs []weightedObject, shardIndex int, shardCount int) ([]string, int64, int64) {
+  sorted := make([]weightedObject, len(objs))
+  copy(sorted, objs)
+  sort.Slice(sorted, func(i int, j int) bool {
+    if sorted[i].weight != sorted[j].weight {
+      return sorted[i].weight > sorted[j].weight
+    }
+    return sorted[i].target < sorted[j].target
+  })
+
+  loads := make([]int64, shardCount)
   var selected []string
-  for i, target := range targets {
-    if i%shardCount == shardIndex {
-      selected = append(selected, target)
+  var totalWeight int64
+
+  for _, item := range sorted {
+    bestShard := 0
+    for s := 1; s < shardCount; s++ {
+      if loads[s] < loads[bestShard] {
+        bestShard = s
+      }
+    }
+    loads[bestShard] += item.weight
+    totalWeight += item.weight
+    if bestShard == shardIndex {
+      selected = append(selected, item.target)
     }
   }
-  return selected
+
+  return selected, loads[shardIndex], totalWeight
 }
 
 func escapeNinjaTarget(target string) string {

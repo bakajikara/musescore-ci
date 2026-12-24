@@ -415,6 +415,7 @@ jobs:
           cat > "${TEMP_POSIX}/shard-env.sh" <<EOF
           if [ -z "\${NINJA_REAL:-}" ]; then
             REAL_POSIX="\$(command -v ninja)"
+            printf '%s\n' "\$REAL_POSIX" > "${TEMP_POSIX}/ninja-real.path"
             export NINJA_REAL="\$(cygpath -w "\$REAL_POSIX")"
             export PATH="${SHIM_POSIX}:\$PATH"
           fi
@@ -514,7 +515,8 @@ jobs:
             sleep 10
           done
 
-          SHARD_DIR="$(cygpath -u "${RUNNER_TEMP}/ccache-shards")"
+          TEMP_POSIX="$(cygpath -u "${RUNNER_TEMP}")"
+          SHARD_DIR="${TEMP_POSIX}/ccache-shards"
           CCACHE_POSIX="$(cygpath -u "${GITHUB_WORKSPACE}/.ccache")"
           mkdir -p "$SHARD_DIR"
 
@@ -546,6 +548,11 @@ jobs:
           echo "Merged ${MERGED} ccache shard archives into ${CCACHE_POSIX}"
           ccache --cleanup
           rm -f build.release/shard.ninja
+
+          # Replace the shard shim with the real ninja binary so CMakeCache.txt's CMAKE_MAKE_PROGRAM
+          # invokes real ninja directly during the final link and install pass.
+          REAL_NINJA_POSIX="$(tr -d '\r\n' < "${TEMP_POSIX}/ninja-real.path")"
+          cp "$REAL_NINJA_POSIX" "${TEMP_POSIX}/ninja-shim/ninja.exe"
 
       - name: Build Portable
         if: matrix.shard == 1
@@ -601,17 +608,28 @@ jobs:
           set -euo pipefail
           ccache --recompress 10 || true
           "${RUNNER_TEMP}/qmlcachegen-cache.exe" --qmlcachegen-cache-prune --max-mb 256 || true
-          echo "TS=$(date -u +"%Y%m%d-%H%M%S")" >> "$GITHUB_OUTPUT"
+
+          CCACHE_POSIX="$(cygpath -u "${GITHUB_WORKSPACE}/.ccache")"
+          QMLCACHE_POSIX="$(cygpath -u "${QMLCACHE_DIR}")"
+
+          CCACHE_FILES=$(find "$CCACHE_POSIX" -mindepth 3 -type f 2>/dev/null | head -n 1 | wc -l | tr -d ' ')
+          QMLCACHE_FILES=$(find "$QMLCACHE_POSIX" -name "*.meta.json" -type f 2>/dev/null | head -n 1 | wc -l | tr -d ' ')
+
+          {
+            echo "TS=$(date -u +"%Y%m%d-%H%M%S")"
+            echo "has_ccache=$([ "$CCACHE_FILES" -gt 0 ] && echo true || echo false)"
+            echo "has_qmlcache=$([ "$QMLCACHE_FILES" -gt 0 ] && echo true || echo false)"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Save ccache
-        if: always() && matrix.shard == 1 && steps.prepare-save.outcome == 'success'
+        if: always() && matrix.shard == 1 && steps.prepare-save.outputs.has_ccache == 'true'
         uses: actions/cache/save@v6
         with:
           path: ${{ github.workspace }}/.ccache
           key: ccache-win-qt${{ needs.prepare.outputs.qt_version }}-${{ needs.prepare.outputs.branch_slug }}-${{ needs.prepare.outputs.short_sha }}-${{ steps.prepare-save.outputs.TS }}
 
       - name: Save qmlcachegen cache
-        if: always() && matrix.shard == 1 && steps.prepare-save.outcome == 'success'
+        if: always() && matrix.shard == 1 && steps.prepare-save.outputs.has_qmlcache == 'true'
         uses: actions/cache/save@v6
         with:
           path: ${{ env.QMLCACHE_DIR }}
