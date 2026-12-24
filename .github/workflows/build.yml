@@ -1,5 +1,5 @@
 name: Windows Portable Build
-run-name: "${{ github.event_name == 'schedule' && 'Warmup: musescore/MuseScore@main' || format('{0}@{1} ({2}-node{3})', inputs.repository || format('{0}/MuseScore', github.repository_owner), inputs.ref, inputs.nodes || '6', inputs.clean_cache && ', clean' || '') }}"
+run-name: "${{ github.event_name == 'schedule' && 'Warmup: musescore/MuseScore@main' || format('{0}@{1} ({2}-node{3})', inputs.repository || format('{0}/MuseScore', github.repository_owner), inputs.ref, inputs.nodes || '20', inputs.clean_cache && ', clean' || '') }}"
 
 on:
   schedule:
@@ -18,14 +18,19 @@ on:
         default: ""
         required: false
       nodes:
-        description: "Total Windows runners (1 coordinator + N-1 workers; falls back to 1 without Tailscale secrets)"
+        description: "Total Windows runners (fastest VM elected as Coordinator; falls back to 1 without Tailscale secrets)"
         type: choice
-        default: "6"
+        default: "20"
         options:
-          - "6"
-          - "1"
-          - "4"
+          - "20"
+          - "16"
+          - "12"
+          - "10"
           - "8"
+          - "6"
+          - "4"
+          - "2"
+          - "1"
         required: false
       base_ref:
         description: "Fallback cache base branch (blank = auto from Qt version)"
@@ -79,7 +84,7 @@ jobs:
       dist_enabled: ${{ steps.resolve.outputs.dist_enabled }}
       total_nodes: ${{ steps.resolve.outputs.total_nodes }}
       worker_count: ${{ steps.resolve.outputs.worker_count }}
-      worker_matrix: ${{ steps.resolve.outputs.worker_matrix }}
+      node_matrix: ${{ steps.resolve.outputs.node_matrix }}
     steps:
       - name: Resolve target ref, Qt version, and warmup necessity
         id: resolve
@@ -99,7 +104,7 @@ jobs:
             IS_WARMUP="true"
             TARGET_REPO="musescore/MuseScore"
             TARGET_REF="main"
-            REQUESTED_NODES="6"
+            REQUESTED_NODES="20"
           else
             IS_WARMUP="false"
             if [ -n "$INPUT_REPO" ]; then
@@ -108,7 +113,7 @@ jobs:
               TARGET_REPO="${GITHUB_REPOSITORY_OWNER}/MuseScore"
             fi
             TARGET_REF="$INPUT_REF"
-            REQUESTED_NODES="${INPUT_NODES:-6}"
+            REQUESTED_NODES="${INPUT_NODES:-20}"
           fi
 
           RAW_BUILD_NUM="$(date -u +%y%m%d%H%M)"
@@ -200,12 +205,12 @@ jobs:
             DIST_ENABLED="true"
             TOTAL_NODES="$REQUESTED_NODES"
             WORKER_COUNT=$((REQUESTED_NODES - 1))
-            WORKER_MATRIX=$(jq -cn --argjson n "$WORKER_COUNT" '[range(1; $n + 1)]')
+            NODE_MATRIX=$(jq -cn --argjson n "$TOTAL_NODES" '[range(1; $n + 1)]')
           else
             DIST_ENABLED="false"
             TOTAL_NODES="1"
             WORKER_COUNT="0"
-            WORKER_MATRIX="[1]"
+            NODE_MATRIX="[1]"
           fi
 
           {
@@ -224,36 +229,81 @@ jobs:
             echo "dist_enabled=${DIST_ENABLED}"
             echo "total_nodes=${TOTAL_NODES}"
             echo "worker_count=${WORKER_COUNT}"
-            echo "worker_matrix=${WORKER_MATRIX}"
+            echo "node_matrix=${NODE_MATRIX}"
           } >> "$GITHUB_OUTPUT"
 
           echo "Target: ${TARGET_REPO}@${TARGET_REF} (${SHORT_SHA}), Qt ${QT_VERSION}, base_ref=${BASE_REF}, should_build=${SHOULD_BUILD}"
-          echo "Distribution: enabled=${DIST_ENABLED}, total_nodes=${TOTAL_NODES}, workers=${WORKER_COUNT}, tailscale_secrets=${HAS_TAILSCALE}"
+          echo "Cluster: dist=${DIST_ENABLED}, total_nodes=${TOTAL_NODES}, workers=${WORKER_COUNT}, tailscale_secrets=${HAS_TAILSCALE}"
 
-  worker:
-    name: worker (${{ matrix.worker }}/${{ needs.prepare.outputs.worker_count }})
+  node:
+    name: node (${{ matrix.node }}/${{ needs.prepare.outputs.total_nodes }})
     needs: prepare
-    if: needs.prepare.outputs.should_build == 'true' && needs.prepare.outputs.dist_enabled == 'true'
+    if: needs.prepare.outputs.should_build == 'true'
     runs-on: windows-2025
-    timeout-minutes: 50
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        worker: ${{ fromJSON(needs.prepare.outputs.worker_matrix) }}
+        node: ${{ fromJSON(needs.prepare.outputs.node_matrix) }}
     steps:
+      - name: Checkout ci repo
+        uses: actions/checkout@v7
+
       - name: Connect to Tailscale
+        if: needs.prepare.outputs.dist_enabled == 'true'
         uses: tailscale/github-action@v4
         with:
           oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
           oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
           tags: tag:ci
-          hostname: fbw-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.worker }}
+          hostname: fbn-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.node }}
 
-      - name: Run FBuildWorker until build completes
+      - name: Elect fastest VM as Coordinator
+        id: elect
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          BUILD_JOB_NAME: build (${{ needs.prepare.outputs.total_nodes }}-node)
+          DIST_ENABLED: ${{ needs.prepare.outputs.dist_enabled }}
+          NODE_INDEX: ${{ matrix.node }}
+          TOTAL_NODES: ${{ needs.prepare.outputs.total_nodes }}
+          NODE_PREFIX: fbn-${{ github.run_id }}-${{ github.run_attempt }}-
+          ELECTION_BENCH_SECONDS: "2.0"
+        run: |
+          set -euo pipefail
+
+          if [ "$DIST_ENABLED" != "true" ]; then
+            {
+              echo "role=coordinator"
+              echo "leader_node=1"
+              echo "leader_job_name=node (1/1)"
+              echo "self_score=0"
+              echo "leader_score=0"
+            } >> "$GITHUB_OUTPUT"
+            echo "Single-node mode: assigned coordinator role directly."
+            exit 0
+          fi
+
+          # Allow inbound TCP 31264 for election (reused by FBuildWorker afterwards).
+          netsh advfirewall firewall add rule \
+            name="FASTBuild Cluster" \
+            dir=in \
+            action=allow \
+            protocol=TCP \
+            localport="${FASTBUILD_PORT}" \
+            profile=any >/dev/null
+
+          cp ./scripts/elect_coordinator.py "${RUNNER_TEMP}/elect_coordinator.py"
+          python3 "${RUNNER_TEMP}/elect_coordinator.py"
+
+      # -----------------------------------------------------------------------
+      # Worker path (runs on the N-1 non-leader nodes)
+      # -----------------------------------------------------------------------
+      - name: Run FBuildWorker until coordinator completes
+        if: steps.elect.outputs.role == 'worker'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_JOB_NAME: ${{ steps.elect.outputs.leader_job_name }}
           BUILD_STEP_NAME: Configure and build with FASTBuild
         run: |
           set -euo pipefail
@@ -272,19 +322,6 @@ jobs:
           if [ -z "$FBUILD_WORKER_EXE" ]; then
             echo "::error::FBuildWorker.exe not found in extracted archive"
             exit 1
-          fi
-
-          netsh advfirewall firewall add rule \
-            name="FASTBuild Worker" \
-            dir=in \
-            action=allow \
-            protocol=TCP \
-            localport="${FASTBUILD_PORT}" \
-            profile=any >/dev/null
-
-          TS_EXE="$(command -v tailscale || echo "/c/Program Files/Tailscale/tailscale.exe")"
-          if [ -x "$TS_EXE" ]; then
-            echo "Tailscale IP: $("$TS_EXE" ip -4 2>/dev/null | tr -d '\r' || echo unknown)"
           fi
 
           cleanup() {
@@ -318,7 +355,7 @@ jobs:
           sys.exit(1)
           PY
 
-          echo "Waiting for coordinator job '${BUILD_JOB_NAME}' to finish compiling..."
+          echo "Waiting for elected coordinator '${BUILD_JOB_NAME}' to finish compiling..."
           while true; do
             if ! kill -0 "$WORKER_PID" 2>/dev/null; then
               echo "::warning::FBuildWorker exited unexpectedly"
@@ -344,17 +381,11 @@ jobs:
             sleep 10
           done
 
-  build:
-    name: build (${{ needs.prepare.outputs.total_nodes }}-node)
-    needs: prepare
-    if: needs.prepare.outputs.should_build == 'true'
-    runs-on: windows-2025
-    timeout-minutes: 60
-    steps:
-      - name: Checkout ci repo
-        uses: actions/checkout@v7
-
+      # -----------------------------------------------------------------------
+      # Coordinator path (runs exclusively on the fastest elected VM)
+      # -----------------------------------------------------------------------
       - name: Build Go helpers
+        if: steps.elect.outputs.role == 'coordinator'
         shell: bash
         run: |
           set -euo pipefail
@@ -363,6 +394,7 @@ jobs:
           ls -lh "${RUNNER_TEMP}/qmlcachegen-cache.exe" "${RUNNER_TEMP}/fbuild-unity-order.exe" "${RUNNER_TEMP}/fbuild-progress.exe"
 
       - name: Install FASTBuild
+        if: steps.elect.outputs.role == 'coordinator'
         shell: bash
         run: |
           set -euo pipefail
@@ -382,6 +414,7 @@ jobs:
           "$FBUILD_EXE" -version
 
       - name: Checkout MuseScore
+        if: steps.elect.outputs.role == 'coordinator'
         uses: actions/checkout@v7
         with:
           repository: ${{ needs.prepare.outputs.repository }}
@@ -390,6 +423,7 @@ jobs:
           clean: true
 
       - name: Configure build metadata
+        if: steps.elect.outputs.role == 'coordinator'
         shell: bash
         env:
           BUILD_NUMBER: ${{ needs.prepare.outputs.build_number }}
@@ -413,13 +447,14 @@ jobs:
 
       - name: Restore Qt cache
         id: restore-qt
+        if: steps.elect.outputs.role == 'coordinator'
         uses: actions/cache/restore@v6
         with:
           path: ${{ env.QT_BASE_DIR }}
           key: qt-win-x64-${{ needs.prepare.outputs.qt_version }}-${{ needs.prepare.outputs.qt_modules_hash }}
 
       - name: Install Qt on cache miss
-        if: steps.restore-qt.outputs.cache-hit != 'true'
+        if: steps.elect.outputs.role == 'coordinator' && steps.restore-qt.outputs.cache-hit != 'true'
         uses: jurplel/install-qt-action@v4
         with:
           version: ${{ needs.prepare.outputs.qt_version }}
@@ -433,13 +468,14 @@ jobs:
           py7zrversion: "@git+https://github.com/miurahr/py7zr.git"
 
       - name: Save clean Qt cache on miss
-        if: steps.restore-qt.outputs.cache-hit != 'true'
+        if: steps.elect.outputs.role == 'coordinator' && steps.restore-qt.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
           path: ${{ env.QT_BASE_DIR }}
           key: qt-win-x64-${{ needs.prepare.outputs.qt_version }}-${{ needs.prepare.outputs.qt_modules_hash }}
 
       - name: Export Qt environment and install qmlcachegen wrapper
+        if: steps.elect.outputs.role == 'coordinator'
         shell: bash
         env:
           QT_VERSION: ${{ needs.prepare.outputs.qt_version }}
@@ -486,7 +522,7 @@ jobs:
 
       - name: Restore FASTBuild cache
         id: restore-fbuild
-        if: inputs.clean_cache != true
+        if: steps.elect.outputs.role == 'coordinator' && inputs.clean_cache != true
         uses: actions/cache/restore@v6
         with:
           path: ${{ env.FBUILD_CACHE_DIR }}
@@ -497,7 +533,7 @@ jobs:
 
       - name: Restore qmlcachegen cache
         id: restore-qmlcache
-        if: inputs.clean_cache != true
+        if: steps.elect.outputs.role == 'coordinator' && inputs.clean_cache != true
         uses: actions/cache/restore@v6
         with:
           path: ${{ env.QMLCACHE_DIR }}
@@ -507,11 +543,13 @@ jobs:
             qmlcache-win-qt${{ needs.prepare.outputs.qt_version }}-${{ needs.prepare.outputs.base_ref }}-
 
       - name: Setup Windows build environment
+        if: steps.elect.outputs.role == 'coordinator'
         shell: cmd
         run: |
           CALL buildscripts\ci\windows\setup.bat --portable ON || exit /b 1
 
       - name: Generate _en.ts files
+        if: steps.elect.outputs.role == 'coordinator'
         shell: bash
         env:
           LUPDATE_ARGS: ""
@@ -525,21 +563,13 @@ jobs:
             bash ./tools/translations/run_lupdate.sh
           fi
 
-      - name: Connect to Tailscale
-        if: needs.prepare.outputs.dist_enabled == 'true'
-        uses: tailscale/github-action@v4
-        with:
-          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
-          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
-          tags: tag:ci
-          hostname: fbc-${{ github.run_id }}-${{ github.run_attempt }}
-
       - name: Discover FASTBuild workers
-        if: needs.prepare.outputs.dist_enabled == 'true'
+        if: steps.elect.outputs.role == 'coordinator' && needs.prepare.outputs.dist_enabled == 'true'
         shell: bash
         env:
           EXPECTED_WORKERS: ${{ needs.prepare.outputs.worker_count }}
-          WORKER_PREFIX: fbw-${{ github.run_id }}-${{ github.run_attempt }}-
+          NODE_PREFIX: fbn-${{ github.run_id }}-${{ github.run_attempt }}-
+          SELF_HOSTNAME: fbn-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.node }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
@@ -552,7 +582,8 @@ jobs:
           import time
 
           expected = int(os.environ["EXPECTED_WORKERS"])
-          prefix = os.environ["WORKER_PREFIX"].lower()
+          prefix = os.environ["NODE_PREFIX"].lower()
+          self_host = os.environ["SELF_HOSTNAME"].lower()
           port = int(os.environ["FASTBUILD_PORT"])
 
           ts = shutil.which("tailscale") or r"C:\Program Files\Tailscale\tailscale.exe"
@@ -562,12 +593,13 @@ jobs:
 
           def probe(ip: str) -> bool:
               try:
-                  with socket.create_connection((ip, port), timeout=2.0):
+                  with socket.create_connection((ip, port), timeout=1.5):
                       return True
               except OSError:
                   return False
 
-          deadline = time.time() + 90.0
+          start = time.time()
+          deadline = start + 120.0
           ready: dict[str, str] = {}
           while time.time() < deadline:
               out = subprocess.check_output([ts, "status", "--json"], text=True)
@@ -575,12 +607,12 @@ jobs:
               peers = status.get("Peer") or {}
               for peer in peers.values():
                   host = (peer.get("HostName") or "").lower()
-                  if not host.startswith(prefix) or not peer.get("Online"):
+                  if not host.startswith(prefix) or host == self_host or not peer.get("Online"):
                       continue
                   ipv4 = next((ip for ip in (peer.get("TailscaleIPs") or []) if "." in ip), "")
                   if ipv4 and host not in ready and probe(ipv4):
                       ready[host] = ipv4
-                      print(f"Worker ready: {host} ({ipv4}:{port})")
+                      print(f"Worker ready (+{time.time() - start:.1f}s): {host} ({ipv4}:{port})")
               if len(ready) >= expected:
                   break
               time.sleep(1.0)
@@ -591,12 +623,13 @@ jobs:
 
           ordered_ips = [ready[h] for h in sorted(ready)]
           workers_env = ";".join(ordered_ips)
-          print(f"Discovered {len(ordered_ips)}/{expected} workers: {workers_env}")
+          print(f"Discovered {len(ordered_ips)}/{expected} workers in {time.time() - start:.1f}s: {workers_env}")
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as fh:
               fh.write(f"FASTBUILD_WORKERS={workers_env}\n")
           PY
 
       - name: Configure and build with FASTBuild
+        if: steps.elect.outputs.role == 'coordinator'
         shell: cmd
         run: |
           SET VC_TOOLS_COMPONENT=Microsoft.VisualStudio.Component.VC.Tools.x86.x64
@@ -647,25 +680,27 @@ jobs:
 
           "%RUNNER_TEMP%\fbuild-unity-order.exe" ^
             -msvc-extra-files "%RUNNER_TEMP%\msvc-extra-files.txt" ^
+            -worker-connection-limit 32 ^
+            -decouple-compile-libs ^
             -stats-out "%RUNNER_TEMP%\fbuild-stats.json" ^
             fbuild.bff || exit /b 1
 
           IF DEFINED FASTBUILD_WORKERS (
-            "%RUNNER_TEMP%\fbuild-progress.exe" -stats "%RUNNER_TEMP%\fbuild-stats.json" -strip-prefix "%CD%" -- FBuild.exe -config fbuild.bff -cache -dist -distverbose -summary all || exit /b 1
+            "%RUNNER_TEMP%\fbuild-progress.exe" -stats "%RUNNER_TEMP%\fbuild-stats.json" -strip-prefix "%CD%" -- FBuild.exe -config fbuild.bff -cache -dist -distverbose -nolocalrace -summary all || exit /b 1
           ) ELSE (
             "%RUNNER_TEMP%\fbuild-progress.exe" -stats "%RUNNER_TEMP%\fbuild-stats.json" -strip-prefix "%CD%" -- FBuild.exe -config fbuild.bff -cache -summary all || exit /b 1
           )
           cmake --install . || exit /b 1
 
       - name: Generate PortableApps launcher
-        if: needs.prepare.outputs.is_warmup != 'true'
+        if: steps.elect.outputs.role == 'coordinator' && needs.prepare.outputs.is_warmup != 'true'
         shell: cmd
         run: |
           CALL C:\portableappslauncher\Launcher\PortableApps.comLauncherGenerator.exe %CD%\build.install || exit /b 1
           dir /b build.install\*.exe || exit /b 1
 
       - name: Upload PortableApps artifact
-        if: needs.prepare.outputs.is_warmup != 'true'
+        if: steps.elect.outputs.role == 'coordinator' && needs.prepare.outputs.is_warmup != 'true'
         uses: actions/upload-artifact@v7
         with:
           name: ${{ env.UPLOAD_ARTIFACT_NAME }}
@@ -675,7 +710,7 @@ jobs:
 
       - name: Prepare caches and write summary
         id: prepare-save
-        if: always()
+        if: always() && steps.elect.outputs.role == 'coordinator'
         shell: bash
         env:
           IS_WARMUP: ${{ needs.prepare.outputs.is_warmup }}
@@ -727,7 +762,7 @@ jobs:
           {
             echo "### Build Summary"
             echo "- Target: \`${{ needs.prepare.outputs.repository }}@${{ needs.prepare.outputs.ref }}\` (\`${{ needs.prepare.outputs.short_sha }}\`)"
-            echo "- Nodes: \`${{ needs.prepare.outputs.total_nodes }}\` (distributed: \`${{ needs.prepare.outputs.dist_enabled }}\`)"
+            echo "- Cluster: \`${{ needs.prepare.outputs.total_nodes }}\` nodes (distributed: \`${{ needs.prepare.outputs.dist_enabled }}\`, coordinator: \`${{ steps.elect.outputs.leader_job_name }}\`)"
             echo "- Qt: \`${{ needs.prepare.outputs.qt_version }}\` (cache hit: \`${{ steps.restore-qt.outputs.cache-hit || 'false' }}\`)"
             echo "- FASTBuild cache: restored \`${RESTORED_FBUILD:-none}\`, total \`${FBUILD_COUNT}\` files (\`${FBUILD_SIZE}\`, delta \`${FBUILD_DELTA}\`, save: \`${SAVE_FBUILD}\`)"
             echo "- ${QML_STATS} (restored \`${RESTORED_QMLCACHE:-none}\`, save: \`${SAVE_QMLCACHE}\`)"
@@ -740,21 +775,21 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Save FASTBuild cache
-        if: always() && steps.prepare-save.outputs.save_fbuild == 'true'
+        if: always() && steps.elect.outputs.role == 'coordinator' && steps.prepare-save.outputs.save_fbuild == 'true'
         uses: actions/cache/save@v6
         with:
           path: ${{ env.FBUILD_CACHE_DIR }}
           key: fbuild-win-qt${{ needs.prepare.outputs.qt_version }}-std-${{ needs.prepare.outputs.branch_slug }}-${{ needs.prepare.outputs.short_sha }}-${{ steps.prepare-save.outputs.TS }}
 
       - name: Save qmlcachegen cache
-        if: always() && steps.prepare-save.outputs.save_qmlcache == 'true'
+        if: always() && steps.elect.outputs.role == 'coordinator' && steps.prepare-save.outputs.save_qmlcache == 'true'
         uses: actions/cache/save@v6
         with:
           path: ${{ env.QMLCACHE_DIR }}
           key: qmlcache-win-qt${{ needs.prepare.outputs.qt_version }}-${{ needs.prepare.outputs.branch_slug }}-${{ needs.prepare.outputs.short_sha }}-${{ steps.prepare-save.outputs.TS }}
 
       - name: Clean up superseded caches
-        if: always() && (steps.prepare-save.outputs.save_fbuild == 'true' || steps.prepare-save.outputs.save_qmlcache == 'true')
+        if: always() && steps.elect.outputs.role == 'coordinator' && (steps.prepare-save.outputs.save_fbuild == 'true' || steps.prepare-save.outputs.save_qmlcache == 'true')
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}

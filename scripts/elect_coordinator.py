@@ -1,0 +1,535 @@
+#!/usr/bin/env python3
+"""Elect the fastest Tailscale peer as FASTBuild Coordinator across symmetric CI nodes."""
+
+from __future__ import annotations
+
+import ast
+import concurrent.futures
+import glob
+import http.server
+import json
+import os
+import platform
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import zlib
+from typing import Any
+
+
+def detect_cpu_model() -> str:
+    """Return a human-readable CPU model string on Windows or Linux."""
+    if os.name == "nt":
+        try:
+            import winreg  # type: ignore[import-not-found]
+
+            key_path = r"HARDWARE\DESCRIPTION\System\CentralProcessor\0"
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key_path) as key:
+                value, _ = winreg.QueryValueEx(key, "ProcessorNameString")
+                if isinstance(value, str) and value.strip():
+                    return value.strip()
+        except OSError:
+            pass
+    proc = platform.processor().strip()
+    if proc:
+        return proc
+    return platform.machine() or "unknown"
+
+
+def _load_benchmark_corpus() -> list[tuple[str, bytes]]:
+    """Load a deterministic set of stdlib Python files into memory before timing."""
+    stdlib_dir = os.path.dirname(os.__file__)
+    candidates = [
+        "ast.py",
+        "inspect.py",
+        "argparse.py",
+        "difflib.py",
+        "tarfile.py",
+        "zipfile.py",
+        "decimal.py",
+        "typing.py",
+    ]
+    corpus: list[tuple[str, bytes]] = []
+    for rel in candidates:
+        full_path = os.path.join(stdlib_dir, rel)
+        if not os.path.isfile(full_path):
+            continue
+        try:
+            with open(full_path, "rb") as fh:
+                raw = fh.read()
+            text = raw.decode("utf-8", errors="ignore")
+            corpus.append((text, raw))
+        except OSError:
+            continue
+
+    if not corpus:
+        for path in sorted(glob.glob(os.path.join(stdlib_dir, "*.py")))[:8]:
+            try:
+                with open(path, "rb") as fh:
+                    raw = fh.read()
+                corpus.append((raw.decode("utf-8", errors="ignore"), raw))
+            except OSError:
+                continue
+
+    return corpus
+
+
+def _bench_worker(duration_sec: float) -> float:
+    """Run compiler-like C parsing and hashing workload for duration_sec and return MB processed."""
+    corpus = _load_benchmark_corpus()
+    if not corpus:
+        return 0.0
+
+    # Warm up imports and verify parseability before timing.
+    valid_corpus: list[tuple[str, bytes]] = []
+    for text, raw in corpus:
+        try:
+            ast.parse(text)
+            valid_corpus.append((text, raw))
+        except SyntaxError:
+            continue
+
+    if not valid_corpus:
+        return 0.0
+
+    total_bytes = 0
+    idx = 0
+    deadline = time.perf_counter() + duration_sec
+    while time.perf_counter() < deadline:
+        text, raw = valid_corpus[idx % len(valid_corpus)]
+        ast.parse(text)
+        zlib.compress(raw, level=1)
+        total_bytes += len(raw)
+        idx += 1
+
+    return total_bytes / (1024.0 * 1024.0)
+
+
+def run_cpu_benchmark(duration_sec: float = 2.0, workers: int | None = None) -> float:
+    """Measure aggregate multi-core parsing+compression throughput in MB/s."""
+    worker_count = workers if workers is not None else max(1, os.cpu_count() or 1)
+    start = time.perf_counter()
+    if worker_count == 1:
+        total_mb = _bench_worker(duration_sec)
+    else:
+        with concurrent.futures.ProcessPoolExecutor(max_workers=worker_count) as pool:
+            futures = [pool.submit(_bench_worker, duration_sec) for _ in range(worker_count)]
+            total_mb = sum(fut.result() for fut in futures)
+    elapsed = max(0.001, time.perf_counter() - start)
+    return round(total_mb / elapsed, 2)
+
+
+def select_leader(entries: list[dict[str, Any]]) -> dict[str, Any]:
+    """Select the single highest-scoring node, breaking ties by lowest node index."""
+    if not entries:
+        raise ValueError("cannot select leader from empty candidate list")
+    return max(entries, key=lambda item: (float(item["score"]), -int(item["node"])))
+
+
+def parse_node_index(hostname: str, prefix: str) -> int | None:
+    """Extract positive integer node index from a Tailscale hostname matching prefix."""
+    low_host = hostname.lower()
+    low_prefix = prefix.lower()
+    if not low_host.startswith(low_prefix):
+        return None
+    suffix = low_host[len(low_prefix):]
+    if not suffix.isdigit():
+        return None
+    val = int(suffix)
+    if val <= 0:
+        return None
+    return val
+
+
+def get_tailscale_exe() -> str:
+    """Locate the Tailscale CLI binary."""
+    found = shutil.which("tailscale")
+    if found:
+        return found
+    return r"C:\Program Files\Tailscale\tailscale.exe"
+
+
+def get_tailscale_peers(prefix: str) -> tuple[str, dict[int, str]]:
+    """Return (self_ipv4, {node_index: ipv4}) for online Tailscale peers matching prefix."""
+    ts_exe = get_tailscale_exe()
+    out = subprocess.check_output([ts_exe, "status", "--json"], text=True)
+    data = json.loads(out)
+
+    self_info = data.get("Self") or {}
+    self_ip = next((ip for ip in (self_info.get("TailscaleIPs") or []) if "." in ip), "")
+
+    peers: dict[int, str] = {}
+    for peer in (data.get("Peer") or {}).values():
+        if not peer.get("Online"):
+            continue
+        host = peer.get("HostName") or ""
+        node_idx = parse_node_index(host, prefix)
+        if node_idx is None:
+            continue
+        ipv4 = next((ip for ip in (peer.get("TailscaleIPs") or []) if "." in ip), "")
+        if ipv4:
+            peers[node_idx] = ipv4
+
+    return self_ip, peers
+
+
+def http_get_json(ip: str, port: int, path: str, timeout: float = 2.0) -> dict[str, Any] | None:
+    """Fetch a JSON response from a peer's election endpoint."""
+    url = f"http://{ip}:{port}{path}"
+    req = urllib.request.Request(url, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if resp.status != 200:
+                return None
+            return json.loads(resp.read().decode("utf-8"))
+    except (OSError, urllib.error.URLError, ValueError):
+        return None
+
+
+class ElectionState:
+    """Thread-safe container shared with the local HTTP server."""
+
+    def __init__(self, self_entry: dict[str, Any]) -> None:
+        self._lock = threading.Lock()
+        self.self_entry = self_entry
+        self.decision: dict[str, Any] | None = None
+        self.acked_nodes: set[int] = set()
+
+    def set_decision(self, decision: dict[str, Any]) -> None:
+        with self._lock:
+            self.decision = decision
+
+    def get_decision(self, requester: int | None = None) -> dict[str, Any]:
+        with self._lock:
+            if self.decision is None:
+                return {"status": "pending"}
+            if requester is not None:
+                self.acked_nodes.add(requester)
+            return dict(self.decision)
+
+    def acked_count(self) -> int:
+        with self._lock:
+            return len(self.acked_nodes)
+
+
+class ReusableThreadingHTTPServer(http.server.ThreadingHTTPServer):
+    allow_reuse_address = True
+
+
+def start_election_server(port: int, state: ElectionState) -> http.server.ThreadingHTTPServer:
+    """Start a threaded HTTP server exposing /score and /decision."""
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            if parsed.path == "/score":
+                payload = state.self_entry
+            elif parsed.path == "/decision":
+                params = urllib.parse.parse_qs(parsed.query)
+                req_vals = params.get("from") or []
+                requester: int | None = None
+                if req_vals and req_vals[0].isdigit():
+                    requester = int(req_vals[0])
+                payload = state.get_decision(requester)
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            # Silence per-request stderr noise.
+            return
+
+    server = ReusableThreadingHTTPServer(("0.0.0.0", port), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server
+
+
+def run_referee_election(
+    self_entry: dict[str, Any],
+    total_nodes: int,
+    prefix: str,
+    port: int,
+    state: ElectionState,
+    collect_window_sec: float = 15.0,
+    max_wait_sec: float = 35.0,
+    ack_wait_sec: float = 8.0,
+) -> dict[str, Any]:
+    """Collect benchmark scores from peers, decide the winner, and serve the decision."""
+    scores: dict[int, dict[str, Any]] = {int(self_entry["node"]): self_entry}
+    start = time.time()
+    first_peer_time: float | None = None
+
+    while True:
+        now = time.time()
+        if len(scores) >= total_nodes:
+            break
+        if now - start >= max_wait_sec:
+            break
+        if first_peer_time is not None and (now - first_peer_time) >= collect_window_sec:
+            break
+
+        _, peers = get_tailscale_peers(prefix)
+        pending = [(node_idx, ip) for node_idx, ip in sorted(peers.items()) if node_idx not in scores]
+        if pending:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(20, len(pending))) as pool:
+                future_map = {
+                    pool.submit(http_get_json, ip, port, "/score", 1.0): (node_idx, ip)
+                    for node_idx, ip in pending
+                }
+                for fut in concurrent.futures.as_completed(future_map):
+                    node_idx, ip = future_map[fut]
+                    resp = fut.result()
+                    if resp is None or "score" not in resp:
+                        continue
+                    scores[node_idx] = {
+                        "node": int(resp["node"]),
+                        "ip": str(resp.get("ip") or ip),
+                        "score": float(resp["score"]),
+                        "cpu": str(resp.get("cpu") or "unknown"),
+                    }
+                    if first_peer_time is None:
+                        first_peer_time = time.time()
+                    print(
+                        f"Collected score ({len(scores)}/{total_nodes}): "
+                        f"node {node_idx} ({ip}) = {scores[node_idx]['score']:.2f} MB/s [{scores[node_idx]['cpu']}]",
+                        flush=True,
+                    )
+
+        if len(scores) < total_nodes:
+            time.sleep(0.5)
+
+    ordered = [scores[k] for k in sorted(scores)]
+    winner = select_leader(ordered)
+    decision: dict[str, Any] = {
+        "status": "decided",
+        "leader_node": int(winner["node"]),
+        "leader_ip": str(winner["ip"]),
+        "leader_score": float(winner["score"]),
+        "leader_cpu": str(winner["cpu"]),
+        "participants": ordered,
+    }
+    state.set_decision(decision)
+    print(
+        f"Election decided ({len(ordered)}/{total_nodes} participants): "
+        f"leader=node {decision['leader_node']} ({decision['leader_ip']}) "
+        f"score={decision['leader_score']:.2f} MB/s [{decision['leader_cpu']}]",
+        flush=True,
+    )
+
+    # Give peers time to fetch the immutable decision before releasing the port for FBuildWorker.
+    expected_acks = max(0, len(ordered) - 1)
+    ack_deadline = time.time() + ack_wait_sec
+    while time.time() < ack_deadline:
+        if state.acked_count() >= expected_acks:
+            break
+        time.sleep(0.25)
+
+    return decision
+
+
+def detect_leader_via_github_api(total_nodes: int) -> dict[str, Any] | None:
+    """Fallback for late-joining runners if referee already handed TCP port to FBuildWorker."""
+    repo = os.environ.get("GITHUB_REPOSITORY")
+    run_id = os.environ.get("GITHUB_RUN_ID")
+    attempt = os.environ.get("GITHUB_RUN_ATTEMPT")
+    if not repo or not run_id or not attempt:
+        return None
+    try:
+        out = subprocess.check_output(
+            [
+                "gh",
+                "api",
+                f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100",
+            ],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+        data = json.loads(out)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+    coord_steps = {"Build Go helpers", "Install FASTBuild", "Checkout MuseScore", "Configure and build with FASTBuild"}
+    for job in data.get("jobs") or []:
+        name = str(job.get("name") or "")
+        if not name.startswith("node (") or not name.endswith(f"/{total_nodes})"):
+            continue
+        inner = name[len("node ("):-len(f"/{total_nodes})")]
+        if not inner.isdigit():
+            continue
+        for step in job.get("steps") or []:
+            if step.get("name") in coord_steps and step.get("status") in ("in_progress", "completed"):
+                if step.get("conclusion") != "skipped":
+                    return {
+                        "status": "decided",
+                        "leader_node": int(inner),
+                        "leader_ip": "",
+                        "leader_score": 0.0,
+                        "leader_cpu": "unknown",
+                        "participants": [],
+                    }
+    return None
+
+
+def run_participant_election(
+    node_idx: int,
+    total_nodes: int,
+    prefix: str,
+    port: int,
+    max_wait_sec: float = 90.0,
+) -> dict[str, Any]:
+    """Wait for the immutable election decision from referee node 1 (or GitHub API if late)."""
+    start = time.time()
+    deadline = start + max_wait_sec
+    last_api_check = 0.0
+    while time.time() < deadline:
+        _, peers = get_tailscale_peers(prefix)
+        if 1 in peers:
+            resp = http_get_json(peers[1], port, f"/decision?from={node_idx}", timeout=1.0)
+            if resp and resp.get("status") == "decided":
+                return resp
+            if resp and resp.get("status") == "pending":
+                time.sleep(0.5)
+                continue
+
+        now = time.time()
+        if (now - start) >= 15.0 and (now - last_api_check) >= 5.0:
+            last_api_check = now
+            api_decision = detect_leader_via_github_api(total_nodes)
+            if api_decision is not None:
+                print(
+                    f"Late joiner detected active coordinator via GitHub API: "
+                    f"node {api_decision['leader_node']}/{total_nodes}",
+                    flush=True,
+                )
+                return api_decision
+
+        time.sleep(0.5)
+
+    raise RuntimeError(f"Timed out after {max_wait_sec:.0f}s waiting for election decision from referee node 1")
+
+
+def write_summary(decision: dict[str, Any], total_nodes: int) -> None:
+    """Append the 20-VM benchmark leaderboard to GITHUB_STEP_SUMMARY on the coordinator."""
+    summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if not summary_path:
+        return
+
+    participants = sorted(
+        decision.get("participants") or [],
+        key=lambda item: (-float(item["score"]), int(item["node"])),
+    )
+    if not participants:
+        return
+
+    scores = [float(item["score"]) for item in participants]
+    best = max(scores)
+    worst = min(scores)
+    spread = best / worst if worst > 0 else 1.0
+
+    lines = [
+        "### Coordinator Election Leaderboard",
+        f"- **Selected Coordinator**: `node ({decision['leader_node']}/{total_nodes})` "
+        f"(`{decision['leader_score']:.2f} MB/s`, `{decision['leader_cpu']}`)",
+        f"- **Participants**: `{len(participants)}/{total_nodes}` | "
+        f"**Fastest / Slowest**: `{best:.2f}` / `{worst:.2f} MB/s` (`{spread:.2f}x`)",
+        "",
+        "| Rank | Node | Score (MB/s) | CPU Model | Role |",
+        "|---:|---|---:|---|---|",
+    ]
+    leader_node = int(decision["leader_node"])
+    for rank, item in enumerate(participants, start=1):
+        role = "**Coordinator**" if int(item["node"]) == leader_node else "Worker"
+        lines.append(
+            f"| {rank} | `node ({item['node']}/{total_nodes})` | "
+            f"`{float(item['score']):.2f}` | `{item['cpu']}` | {role} |"
+        )
+    lines.append("")
+
+    with open(summary_path, "a", encoding="utf-8") as fh:
+        fh.write("\n".join(lines) + "\n")
+
+
+def main() -> int:
+    node_idx = int(os.environ["NODE_INDEX"])
+    total_nodes = int(os.environ["TOTAL_NODES"])
+    prefix = os.environ["NODE_PREFIX"]
+    port = int(os.environ.get("ELECTION_PORT", os.environ.get("FASTBUILD_PORT", "31264")))
+    bench_sec = float(os.environ.get("ELECTION_BENCH_SECONDS", "2.0"))
+
+    cpu_model = detect_cpu_model()
+    score = run_cpu_benchmark(duration_sec=bench_sec)
+    self_ip, _ = get_tailscale_peers(prefix)
+    self_entry = {
+        "node": node_idx,
+        "ip": self_ip,
+        "score": score,
+        "cpu": cpu_model,
+    }
+    print(
+        f"Local benchmark: node {node_idx}/{total_nodes} ({self_ip}) = "
+        f"{score:.2f} MB/s [{cpu_model}]",
+        flush=True,
+    )
+
+    state = ElectionState(self_entry)
+    server = start_election_server(port, state)
+    try:
+        if node_idx == 1:
+            decision = run_referee_election(
+                self_entry=self_entry,
+                total_nodes=total_nodes,
+                prefix=prefix,
+                port=port,
+                state=state,
+            )
+        else:
+            decision = run_participant_election(
+                node_idx=node_idx,
+                total_nodes=total_nodes,
+                prefix=prefix,
+                port=port,
+            )
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    leader_node = int(decision["leader_node"])
+    role = "coordinator" if leader_node == node_idx else "worker"
+    leader_job_name = f"node ({leader_node}/{total_nodes})"
+
+    if role == "coordinator":
+        write_summary(decision, total_nodes)
+
+    gh_output = os.environ.get("GITHUB_OUTPUT")
+    if gh_output:
+        with open(gh_output, "a", encoding="utf-8") as fh:
+            fh.write(f"role={role}\n")
+            fh.write(f"leader_node={leader_node}\n")
+            fh.write(f"leader_job_name={leader_job_name}\n")
+            fh.write(f"self_score={score:.2f}\n")
+            fh.write(f"leader_score={float(decision['leader_score']):.2f}\n")
+
+    print(
+        f"Role assigned: {role} (coordinator is {leader_job_name}, "
+        f"score={float(decision['leader_score']):.2f} MB/s)",
+        flush=True,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
