@@ -485,38 +485,51 @@ def run_referee_election(
         flush=True,
     )
 
-    # Push the immutable decision to all participants in parallel so they wake immediately.
-    push_targets = [
-        (int(item["node"]), str(item["ip"]))
+    # Push the immutable decision to all participants in parallel and retry any unacked
+    # coordinators/peers until all K coordinators have acknowledged.
+    self_node = int(self_entry["node"])
+    coord_nodes = {int(c["node"]) for c in assignment["coordinators"]}
+    other_coord_nodes = coord_nodes - {self_node}
+    referee_is_coord = self_node in coord_nodes
+    peer_ips: dict[int, str] = {
+        int(item["node"]): str(item["ip"])
         for item in ordered
-        if int(item["node"]) != int(self_entry["node"]) and item.get("ip")
-    ]
-    if push_targets:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(20, len(push_targets))) as pool:
+        if int(item["node"]) != self_node and item.get("ip")
+    }
+
+    def push_unacked(targets: list[tuple[int, str]]) -> None:
+        if not targets:
+            return
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(20, len(targets))) as pool:
             future_map = {
                 pool.submit(http_post_json, ip, port, "/decision", decision, 1.5): node_idx
-                for node_idx, ip in push_targets
+                for node_idx, ip in targets
             }
             for fut in concurrent.futures.as_completed(future_map):
                 node_idx = future_map[fut]
                 if fut.result():
                     state.mark_acked(node_idx)
 
-    # Wait briefly for any remaining peers that need to pull /decision before releasing the port.
-    # If referee itself is a worker and some late joiners haven't polled yet, stay up briefly
-    # (up to 4s) so late workers get the exact decision without delaying any coordinator.
-    self_node = int(self_entry["node"])
-    coord_nodes = {int(c["node"]) for c in assignment["coordinators"]}
-    referee_is_coord = self_node in coord_nodes
+    push_unacked(list(peer_ips.items()))
+
     expected_acks = max(0, (len(ordered) - 1) if referee_is_coord else (total_nodes - 1))
-    effective_wait = ack_wait_sec if referee_is_coord else min(ack_wait_sec, 4.0)
+    effective_wait = ack_wait_sec if referee_is_coord else min(ack_wait_sec, 5.0)
     ack_deadline = time.time() + effective_wait
-    while time.time() < ack_deadline:
-        if state.acked_count() >= expected_acks:
+    coord_deadline = time.time() + max(ack_wait_sec, 12.0)
+    while time.time() < coord_deadline:
+        with state._lock:
+            acked_now = set(state.acked_nodes)
+        missing_coords = [(n, peer_ips[n]) for n in other_coord_nodes if n not in acked_now and n in peer_ips]
+        if missing_coords:
+            push_unacked(missing_coords)
+            time.sleep(0.25)
+            continue
+        if len(acked_now) >= expected_acks or time.time() >= ack_deadline:
             break
-        if referee_is_coord and state.acked_count() >= max(0, len(ordered) - 1):
-            break
-        time.sleep(0.1)
+        missing_workers = [(n, ip) for n, ip in peer_ips.items() if n not in acked_now]
+        if missing_workers:
+            push_unacked(missing_workers)
+        time.sleep(0.25)
 
     return decision
 
@@ -598,6 +611,7 @@ def run_participant_election(
     start = time.time()
     deadline = start + max_wait_sec
     last_api_check = 0.0
+    last_referee_contact = 0.0
     referee_ip = ""
     while time.time() < deadline:
         if state is not None and state.decision_event.wait(timeout=0.15):
@@ -614,12 +628,14 @@ def run_participant_election(
             if resp and resp.get("status") == "decided":
                 return resp
             if resp and resp.get("status") == "pending":
+                last_referee_contact = time.time()
                 if state is None:
                     time.sleep(0.15)
                 continue
 
         now = time.time()
-        if (now - start) >= 8.0 and (now - last_api_check) >= 4.0:
+        referee_quiet = (last_referee_contact == 0.0) or ((now - last_referee_contact) >= 10.0)
+        if referee_quiet and (now - start) >= 20.0 and (now - last_api_check) >= 5.0:
             last_api_check = now
             api_decision = detect_leader_via_github_api(total_nodes)
             if api_decision is not None:
