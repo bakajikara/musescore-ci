@@ -40,4 +40,4 @@ In the tailnet ACL/grants, define `tag:ci` and allow TCP port `31264` from `tag:
 
 ## Scheduled warmup
 
-Runs daily at 00:37 UTC (09:37 JST) against `musescore/MuseScore@main` with `nodes=1` and without uploading an artifact. If `main` has not moved since the latest warmup cache and that cache is less than 5 days old, the Windows build job is skipped.
+Runs daily at 00:37 UTC (09:37 JST) against `musescore/MuseScore@main` with `nodes=6` (or `1` when Tailscale secrets are not configured) and without uploading an artifact. If `main` has not moved since the latest warmup cache and that cache is less than 5 days old, the Windows build job is skipped.

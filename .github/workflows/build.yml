@@ -98,7 +98,7 @@ jobs:
             IS_WARMUP="true"
             TARGET_REPO="musescore/MuseScore"
             TARGET_REF="main"
-            REQUESTED_NODES="1"
+            REQUESTED_NODES="6"
           else
             IS_WARMUP="false"
             if [ -n "$INPUT_REPO" ]; then
