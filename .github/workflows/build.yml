@@ -205,12 +205,15 @@ jobs:
             DIST_ENABLED="true"
             TOTAL_NODES="$REQUESTED_NODES"
             WORKER_COUNT=$((REQUESTED_NODES - 1))
-            NODE_MATRIX=$(jq -cn --argjson n "$TOTAL_NODES" '[range(1; $n + 1)]')
+            NODE_WIDTH=${#TOTAL_NODES}
+            NODE_MATRIX=$(jq -cn --argjson n "$TOTAL_NODES" --argjson w "$NODE_WIDTH" '
+              [range(1; $n + 1) | tostring | if length < $w then ("0" * ($w - length)) + . else . end]
+            ')
           else
             DIST_ENABLED="false"
             TOTAL_NODES="1"
             WORKER_COUNT="0"
-            NODE_MATRIX="[1]"
+            NODE_MATRIX='["1"]'
           fi
 
           {

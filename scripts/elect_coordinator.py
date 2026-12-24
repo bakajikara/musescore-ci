@@ -131,6 +131,12 @@ def select_leader(entries: list[dict[str, Any]]) -> dict[str, Any]:
     return max(entries, key=lambda item: (float(item["score"]), -int(item["node"])))
 
 
+def format_node_job_name(node_idx: int, total_nodes: int) -> str:
+    """Format matrix job display name with zero-padding matching the workflow matrix."""
+    width = len(str(total_nodes))
+    return f"node ({node_idx:0{width}d}/{total_nodes})"
+
+
 def parse_node_index(hostname: str, prefix: str) -> int | None:
     """Extract positive integer node index from a Tailscale hostname matching prefix."""
     low_host = hostname.lower()
@@ -442,7 +448,7 @@ def write_summary(decision: dict[str, Any], total_nodes: int) -> None:
 
     lines = [
         "### Coordinator Election Leaderboard",
-        f"- **Selected Coordinator**: `node ({decision['leader_node']}/{total_nodes})` "
+        f"- **Selected Coordinator**: `{format_node_job_name(int(decision['leader_node']), total_nodes)}` "
         f"(`{decision['leader_score']:.2f} MB/s`, `{decision['leader_cpu']}`)",
         f"- **Participants**: `{len(participants)}/{total_nodes}` | "
         f"**Fastest / Slowest**: `{best:.2f}` / `{worst:.2f} MB/s` (`{spread:.2f}x`)",
@@ -454,7 +460,7 @@ def write_summary(decision: dict[str, Any], total_nodes: int) -> None:
     for rank, item in enumerate(participants, start=1):
         role = "**Coordinator**" if int(item["node"]) == leader_node else "Worker"
         lines.append(
-            f"| {rank} | `node ({item['node']}/{total_nodes})` | "
+            f"| {rank} | `{format_node_job_name(int(item['node']), total_nodes)}` | "
             f"`{float(item['score']):.2f}` | `{item['cpu']}` | {role} |"
         )
     lines.append("")
@@ -480,7 +486,7 @@ def main() -> int:
         "cpu": cpu_model,
     }
     print(
-        f"Local benchmark: node {node_idx}/{total_nodes} ({self_ip}) = "
+        f"Local benchmark: {format_node_job_name(node_idx, total_nodes)} ({self_ip}) = "
         f"{score:.2f} MB/s [{cpu_model}]",
         flush=True,
     )
@@ -509,10 +515,15 @@ def main() -> int:
 
     leader_node = int(decision["leader_node"])
     role = "coordinator" if leader_node == node_idx else "worker"
-    leader_job_name = f"node ({leader_node}/{total_nodes})"
+    leader_job_name = format_node_job_name(leader_node, total_nodes)
 
     if role == "coordinator":
         write_summary(decision, total_nodes)
+        print(
+            f"::notice title=Selected Coordinator::{leader_job_name} "
+            f"({float(decision['leader_score']):.2f} MB/s, {decision.get('leader_cpu', 'unknown')})",
+            flush=True,
+        )
 
     gh_output = os.environ.get("GITHUB_OUTPUT")
     if gh_output:

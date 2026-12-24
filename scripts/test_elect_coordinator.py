@@ -33,11 +33,19 @@ class TestElectCoordinator(unittest.TestCase):
         self.assertEqual(winner2["node"], 5)
 
     def test_parse_node_index(self) -> None:
+        self.assertEqual(elect_coordinator.parse_node_index("fbn-123-1-01", "fbn-123-1-"), 1)
         self.assertEqual(elect_coordinator.parse_node_index("fbn-123-1-7", "fbn-123-1-"), 7)
         self.assertEqual(elect_coordinator.parse_node_index("FBN-123-1-20", "fbn-123-1-"), 20)
         self.assertIsNone(elect_coordinator.parse_node_index("fbn-123-1-0", "fbn-123-1-"))
         self.assertIsNone(elect_coordinator.parse_node_index("fbn-123-1-abc", "fbn-123-1-"))
         self.assertIsNone(elect_coordinator.parse_node_index("other-1", "fbn-123-1-"))
+
+    def test_format_node_job_name_zero_pads_two_digit_clusters(self) -> None:
+        self.assertEqual(elect_coordinator.format_node_job_name(1, 20), "node (01/20)")
+        self.assertEqual(elect_coordinator.format_node_job_name(20, 20), "node (20/20)")
+        self.assertEqual(elect_coordinator.format_node_job_name(3, 10), "node (03/10)")
+        self.assertEqual(elect_coordinator.format_node_job_name(3, 8), "node (3/8)")
+        self.assertEqual(elect_coordinator.format_node_job_name(1, 1), "node (1/1)")
 
     def test_cpu_benchmark_returns_positive_score(self) -> None:
         score = elect_coordinator.run_cpu_benchmark(duration_sec=0.2, workers=2)
