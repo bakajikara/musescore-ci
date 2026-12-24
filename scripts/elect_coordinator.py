@@ -409,7 +409,7 @@ def run_referee_election(
     scores: dict[int, dict[str, Any]] = {int(self_entry["node"]): self_entry}
     start = time.time()
     first_peer_time: float | None = None
-    quorum = min(total_nodes, max(coordinator_count + 4, (total_nodes * 3) // 5))
+    quorum = min(total_nodes, max(coordinator_count + 4, (total_nodes * 3) // 4))
 
     while True:
         now = time.time()
@@ -419,7 +419,7 @@ def run_referee_election(
             break
         if first_peer_time is not None:
             since_first = now - first_peer_time
-            if len(scores) >= quorum and since_first >= 0.4:
+            if len(scores) >= quorum and since_first >= 1.0:
                 break
             if since_first >= 5.0 and len(scores) >= coordinator_count:
                 break
@@ -582,6 +582,7 @@ def detect_leader_via_github_api(total_nodes: int) -> dict[str, Any] | None:
                         "leader_ip": "",
                         "leader_score": 0.0,
                         "leader_cpu": "unknown",
+                        "watch_all_coordinators": True,
                         "coordinators": [
                             {
                                 "shard_index": 1,
@@ -760,7 +761,11 @@ def resolve_node_outputs(
     primary = coordinators[0]
     primary_node = int(primary["node"])
     primary_ip = str(primary.get("ip") or decision.get("leader_ip") or "")
-    primary_job_name = format_node_job_name(primary_node, total_nodes)
+    primary_job_name = (
+        "__ALL_COORDINATORS__"
+        if decision.get("watch_all_coordinators")
+        else format_node_job_name(primary_node, total_nodes)
+    )
 
     coord_by_shard = {int(c["shard_index"]): c for c in coordinators}
     coord_by_node = {int(c["node"]): c for c in coordinators}

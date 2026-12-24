@@ -178,6 +178,34 @@ class TestElectCoordinator(unittest.TestCase):
         for late in (6, 7, 8):
             self.assertIn(str(late), res["worker_to_shard"])
 
+    def test_api_fallback_decision_sets_watch_all_coordinators_sentinel(self) -> None:
+        api_dec = {
+            "status": "decided",
+            "strategy": "fastest",
+            "coordinator_count": 1,
+            "leader_node": 1,
+            "leader_ip": "",
+            "leader_score": 0.0,
+            "leader_cpu": "unknown",
+            "watch_all_coordinators": True,
+            "coordinators": [
+                {
+                    "shard_index": 1,
+                    "node": 1,
+                    "ip": "",
+                    "score": 0.0,
+                    "cpu": "unknown",
+                    "worker_nodes": [],
+                    "worker_speed_sum": 0.0,
+                }
+            ],
+            "worker_to_shard": {},
+            "participants": [],
+        }
+        out = elect_coordinator.resolve_node_outputs(api_dec, 19, 20, "fbn-99-1-", 200.0)
+        self.assertEqual(out["role"], "worker")
+        self.assertEqual(out["primary_job_name"], "__ALL_COORDINATORS__")
+
 
 if __name__ == "__main__":
     unittest.main()

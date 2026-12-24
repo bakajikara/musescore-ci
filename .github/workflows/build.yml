@@ -441,12 +441,23 @@ jobs:
               "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}/jobs?per_page=100" \
               2>/dev/null \
               | jq -r --arg job "$BUILD_JOB_NAME" --arg step "$BUILD_STEP_NAME" '
-                (.jobs // [] | map(select(.name == $job)) | .[0]) as $j
-                | if $j == null then "pending"
-                  elif $j.status == "completed" then "done:job:" + ($j.conclusion // "unknown")
-                  elif (($j.steps // [] | map(select(.name == $step and .status == "completed")) | length) > 0) then "done:step"
-                  else "running"
-                  end
+                if $job == "__ALL_COORDINATORS__" then
+                  (.jobs // [] | map(select(.name | startswith("node (")))) as $nodes
+                  | ($nodes | map(select((.steps // []) | any((.name == "Generate PortableApps launcher" or .name == "Prepare caches and write summary") and (.status == "in_progress" or .status == "completed") and .conclusion != "skipped")))) as $post
+                  | ($nodes | map(select((.steps // []) | any((.name == "Restore Qt cache" or .name == "Prepare workspace and tools" or .name == $step) and .conclusion != "skipped" and (.status == "in_progress" or .status == "completed"))))) as $coords
+                  | ($coords | map(select(.status != "completed" and (((.steps // []) | map(select(.name == $step and .status == "completed")) | length) == 0)))) as $active
+                  | if ($post | length) > 0 then "done:primary_post"
+                    elif ($coords | length) > 0 and ($active | length) == 0 then "done:all_coords"
+                    else "running"
+                    end
+                else
+                  (.jobs // [] | map(select(.name == $job)) | .[0]) as $j
+                  | if $j == null then "pending"
+                    elif $j.status == "completed" then "done:job:" + ($j.conclusion // "unknown")
+                    elif (($j.steps // [] | map(select(.name == $step and .status == "completed")) | length) > 0) then "done:step"
+                    else "running"
+                    end
+                end
               ' 2>/dev/null | tr -d '\r' || echo "api_error")
 
             if [[ "$STATE" == done:* ]]; then
