@@ -207,8 +207,15 @@ func isExcludedQmlOrRccTarget(target string) bool {
   lower := strings.ToLower(strings.ReplaceAll(target, "\\", "/"))
   return strings.Contains(lower, "qmlcache") ||
     strings.Contains(lower, "_qml.dir/") ||
+    strings.Contains(lower, "_qmlplugin.dir/") ||
     strings.Contains(lower, "/.qt/rcc/") ||
     strings.Contains(lower, "/.rcc/")
+}
+
+func isQmlCacheArtifact(token string) bool {
+  lower := strings.ToLower(strings.ReplaceAll(token, "\\", "/"))
+  return strings.Contains(lower, "qmlcache") ||
+    strings.HasSuffix(lower, ".aotstats")
 }
 
 func isCompileRule(rule string) bool {
@@ -252,9 +259,9 @@ func escapeNinjaTarget(target string) string {
   return b.String()
 }
 
-// buildBarrierFreeShardNinja rewrites build.ninja so that cmake_object_order_depends_target_*
-// keeps all header/codegen dependencies (moc, uic, custom commands) without pulling in
-// upstream static library compilation or linking from other shards.
+// buildBarrierFreeShardNinja rewrites build.ninja so that non-linker edges keep all
+// header/codegen dependencies (moc, uic, custom commands) without pulling in upstream
+// static library compilation, linking, or qmlcachegen from other shards.
 func buildBarrierFreeShardNinja(buildNinja []byte, selectedTargets []string) ([]byte, int) {
   statements := splitNinjaStatements(string(buildNinja))
 
@@ -321,7 +328,7 @@ func buildBarrierFreeShardNinja(buildNinja []byte, selectedTargets []string) ([]
 
     depSet := make(map[string]struct{})
     addDep := func(tok string) {
-      if tok == "" || isObjectPath(tok) {
+      if tok == "" || isObjectPath(tok) || isQmlCacheArtifact(tok) {
         return
       }
       if mapped, isLib := libAlias[tok]; isLib {
@@ -394,6 +401,10 @@ func rewriteNonLinkerEdge(edge ninjaEdge, libAlias map[string]string) (string, b
     seen := make(map[string]struct{}, len(tokens))
     var res []string
     for _, tok := range tokens {
+      if isQmlCacheArtifact(tok) {
+        changed = true
+        continue
+      }
       mapped := tok
       if alias, ok := libAlias[tok]; ok {
         mapped = alias

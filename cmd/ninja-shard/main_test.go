@@ -14,14 +14,15 @@ func TestFilterObjectTargetsExcludesNonCompileAndQmlRcc(t *testing.T) {
     "src/app/CMakeFiles/app.dir/.rcc/qmlcache/app_Main_qml.cpp.obj: CXX_COMPILER__app_RelWithDebInfo",
     "src/appshell/qml/MuseScore/AppShell/CMakeFiles/appshell_qml.dir/.qt/rcc/qrc_qmake_MuseScore_AppShell.cpp.obj: CXX_COMPILER__appshell_qml_RelWithDebInfo",
     "muse/framework/ui/qml/Muse/Ui/CMakeFiles/muse_ui_qml.dir/Unity/unity_0_cxx.cxx.obj: CXX_COMPILER__muse_ui_qml_RelWithDebInfo",
+    "muse/framework/testflow/qml/Muse/Testflow/CMakeFiles/muse_testflow_qmlplugin.dir/plugin.cpp.obj: CXX_COMPILER__muse_testflow_qmlplugin_RelWithDebInfo",
     "src/engraving/engraving.lib: CXX_STATIC_LIBRARY_LINKER__engraving_RelWithDebInfo",
     "src/app/musescore.exe: CXX_EXECUTABLE_LINKER__musescore_RelWithDebInfo",
     "all: phony",
   }, "\n")
 
   got, excludedQml := filterObjectTargets([]byte(sample))
-  if excludedQml != 3 {
-    t.Fatalf("expected 3 excluded qml/rcc targets, got %d", excludedQml)
+  if excludedQml != 4 {
+    t.Fatalf("expected 4 excluded qml/rcc targets, got %d", excludedQml)
   }
 
   want := []string{
