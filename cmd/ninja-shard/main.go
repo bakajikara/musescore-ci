@@ -18,6 +18,15 @@ type shardConfig struct {
   shardCount int
 }
 
+type ninjaEdge struct {
+  outputs   []string
+  implicitO []string
+  rule      string
+  inputs    []string
+  implicitI []string
+  orderOnly []string
+}
+
 func main() {
   cfg, err := loadShardConfig()
   if err != nil {
@@ -53,7 +62,8 @@ func loadShardConfig() (shardConfig, error) {
 }
 
 func executeShard(cfg shardConfig, args []string) int {
-  if shouldPassthrough(args) {
+  cwd, _ := os.Getwd()
+  if shouldPassthrough(args, cwd) {
     return runCmd(cfg.realNinja, args)
   }
   if isInstallInvocation(args) {
@@ -68,37 +78,53 @@ func executeShard(cfg shardConfig, args []string) int {
   }
 
   allObjs, excludedQml := filterObjectTargets(rawTargets)
+  if len(allObjs) == 0 {
+    return runCmd(cfg.realNinja, args)
+  }
+
   selected := selectShardTargets(allObjs, cfg.shardIndex, cfg.shardCount)
+  if len(selected) == 0 {
+    return 0
+  }
+
+  buildNinjaBytes, err := os.ReadFile("build.ninja")
+  if err != nil {
+    fmt.Fprintf(os.Stderr, "ninja-shard: failed to read build.ninja: %v\n", err)
+    return 1
+  }
+
+  shardContent, rewrittenLibs := buildBarrierFreeShardNinja(buildNinjaBytes, selected)
+  shardFile := "shard.ninja"
+  if err := os.WriteFile(shardFile, shardContent, 0o644); err != nil {
+    fmt.Fprintf(os.Stderr, "ninja-shard: failed to write %s: %v\n", shardFile, err)
+    return 1
+  }
 
   fmt.Printf(
-    "ninja-shard [%d/%d]: compiling %d / %d C/C++ object targets (excluded %d qmlcache targets)\n",
+    "ninja-shard [%d/%d]: compiling %d / %d C/C++ object targets (excluded %d qml/rcc targets, rewrote %d library barriers)\n",
     cfg.shardIndex+1,
     cfg.shardCount,
     len(selected),
     len(allObjs),
     excludedQml,
+    rewrittenLibs,
   )
-
-  if len(selected) == 0 {
-    return 0
-  }
-
-  shardFile := "shard.ninja"
-  if err := writeShardNinjaFile(shardFile, selected); err != nil {
-    fmt.Fprintf(os.Stderr, "ninja-shard: failed to write %s: %v\n", shardFile, err)
-    return 1
-  }
 
   forwarded := buildShardNinjaArgs(args, shardFile, "__musescore_shard")
   return runCmd(cfg.realNinja, forwarded)
 }
 
-func shouldPassthrough(args []string) bool {
-  if cwd, err := os.Getwd(); err == nil {
-    lowerCwd := strings.ToLower(cwd)
-    if strings.Contains(lowerCwd, "cmakescratch") || strings.Contains(lowerCwd, "cmaketmp") {
-      return true
-    }
+func isSubbuildDir(cwd string) bool {
+  lower := strings.ToLower(strings.ReplaceAll(cwd, "\\", "/"))
+  return strings.Contains(lower, "cmakescratch") ||
+    strings.Contains(lower, "cmaketmp") ||
+    strings.Contains(lower, "/_deps/") ||
+    strings.Contains(lower, "-subbuild")
+}
+
+func shouldPassthrough(args []string, cwd string) bool {
+  if isSubbuildDir(cwd) {
+    return true
   }
 
   for i := 0; i < len(args); i++ {
@@ -165,8 +191,7 @@ func filterObjectTargets(raw []byte) ([]string, int) {
       continue
     }
 
-    lowerTarget := strings.ToLower(target)
-    if strings.Contains(lowerTarget, "qmlcache") {
+    if isExcludedQmlOrRccTarget(target) {
       excludedQml++
       continue
     }
@@ -178,8 +203,30 @@ func filterObjectTargets(raw []byte) ([]string, int) {
   return targets, excludedQml
 }
 
+func isExcludedQmlOrRccTarget(target string) bool {
+  lower := strings.ToLower(strings.ReplaceAll(target, "\\", "/"))
+  return strings.Contains(lower, "qmlcache") ||
+    strings.Contains(lower, "_qml.dir/") ||
+    strings.Contains(lower, "/.qt/rcc/") ||
+    strings.Contains(lower, "/.rcc/")
+}
+
 func isCompileRule(rule string) bool {
   return strings.HasPrefix(rule, "CXX_COMPILER__") || strings.HasPrefix(rule, "C_COMPILER__")
+}
+
+func isLibraryLinkerRule(rule string) bool {
+  return strings.HasPrefix(rule, "CXX_STATIC_LIBRARY_LINKER__") ||
+    strings.HasPrefix(rule, "C_STATIC_LIBRARY_LINKER__") ||
+    strings.HasPrefix(rule, "CXX_SHARED_LIBRARY_LINKER__") ||
+    strings.HasPrefix(rule, "C_SHARED_LIBRARY_LINKER__") ||
+    strings.HasPrefix(rule, "CXX_MODULE_LIBRARY_LINKER__") ||
+    strings.HasPrefix(rule, "C_MODULE_LIBRARY_LINKER__")
+}
+
+func isObjectPath(token string) bool {
+  lower := strings.ToLower(token)
+  return strings.HasSuffix(lower, ".obj") || strings.HasSuffix(lower, ".o")
 }
 
 func selectShardTargets(targets []string, shardIndex int, shardCount int) []string {
@@ -205,16 +252,349 @@ func escapeNinjaTarget(target string) string {
   return b.String()
 }
 
-func writeShardNinjaFile(path string, targets []string) error {
+// buildBarrierFreeShardNinja rewrites build.ninja so that cmake_object_order_depends_target_*
+// keeps all header/codegen dependencies (moc, uic, custom commands) without pulling in
+// upstream static library compilation or linking from other shards.
+func buildBarrierFreeShardNinja(buildNinja []byte, selectedTargets []string) ([]byte, int) {
+  statements := splitNinjaStatements(string(buildNinja))
+
+  objOrderDeps := make(map[string][]string)
+  libEdges := make(map[string]ninjaEdge)
+  libAlias := make(map[string]string)
+
+  for _, stmt := range statements {
+    if !strings.HasPrefix(stmt.logical, "build ") {
+      continue
+    }
+    edge, ok := parseNinjaBuildEdge(stmt.logical)
+    if !ok {
+      continue
+    }
+
+    if isCompileRule(edge.rule) {
+      for _, out := range edge.outputs {
+        objOrderDeps[out] = edge.orderOnly
+      }
+      continue
+    }
+
+    if isLibraryLinkerRule(edge.rule) {
+      for _, out := range edge.outputs {
+        libEdges[out] = edge
+      }
+    }
+  }
+
+  // Assign deterministic synthetic phony names for every library output.
+  libKeys := make([]string, 0, len(libEdges))
+  for out := range libEdges {
+    libKeys = append(libKeys, out)
+  }
+  sort.Strings(libKeys)
+  for idx, out := range libKeys {
+    libAlias[out] = fmt.Sprintf("__shard_lib_deps_%d", idx)
+  }
+
+  // Rewrite cmake_object_order_depends_target_* edges to reference header-only phony aliases
+  // instead of full .lib outputs.
+  var outBuf bytes.Buffer
+  outBuf.Grow(len(buildNinja) + 64*1024)
+
+  for _, stmt := range statements {
+    if strings.HasPrefix(stmt.logical, "build cmake_object_order_depends_target_") {
+      edge, ok := parseNinjaBuildEdge(stmt.logical)
+      if ok && edge.rule == "phony" {
+        rewritten := rewriteOrderDependsEdge(edge, libAlias)
+        outBuf.WriteString(rewritten)
+        continue
+      }
+    }
+    outBuf.WriteString(stmt.raw)
+  }
+
+  // Append synthetic header/codegen-only dependency nodes for each library.
+  outBuf.WriteString("\n# Synthetic library header-only dependency aliases for sharded compilation\n")
+  for _, libOut := range libKeys {
+    alias := libAlias[libOut]
+    edge := libEdges[libOut]
+
+    depSet := make(map[string]struct{})
+    addDep := func(tok string) {
+      if tok == "" || isObjectPath(tok) {
+        return
+      }
+      if mapped, isLib := libAlias[tok]; isLib {
+        if mapped != alias {
+          depSet[mapped] = struct{}{}
+        }
+        return
+      }
+      depSet[tok] = struct{}{}
+    }
+
+    // Preserve any non-object inputs and order-only dependencies attached to the library edge.
+    for _, tok := range edge.inputs {
+      if isObjectPath(tok) {
+        for _, ord := range objOrderDeps[tok] {
+          addDep(ord)
+        }
+        continue
+      }
+      addDep(tok)
+    }
+    for _, tok := range edge.implicitI {
+      addDep(tok)
+    }
+    for _, tok := range edge.orderOnly {
+      addDep(tok)
+    }
+
+    deps := make([]string, 0, len(depSet))
+    for d := range depSet {
+      deps = append(deps, d)
+    }
+    sort.Strings(deps)
+
+    outBuf.WriteString("build ")
+    outBuf.WriteString(alias)
+    outBuf.WriteString(": phony")
+    if len(deps) > 0 {
+      outBuf.WriteString(" ||")
+      for _, d := range deps {
+        outBuf.WriteString(" ")
+        outBuf.WriteString(d)
+      }
+    }
+    outBuf.WriteString("\n")
+  }
+
+  // Append the shard phony target listing only this worker's C/C++ object files.
+  outBuf.WriteString("\nbuild __musescore_shard: phony")
+  for _, t := range selectedTargets {
+    outBuf.WriteString(" $\n  ")
+    outBuf.WriteString(escapeNinjaTarget(t))
+  }
+  outBuf.WriteString("\n")
+
+  return outBuf.Bytes(), len(libKeys)
+}
+
+func rewriteOrderDependsEdge(edge ninjaEdge, libAlias map[string]string) string {
+  mapList := func(tokens []string) []string {
+    seen := make(map[string]struct{}, len(tokens))
+    var res []string
+    for _, tok := range tokens {
+      mapped := tok
+      if alias, ok := libAlias[tok]; ok {
+        mapped = alias
+      }
+      if _, dup := seen[mapped]; dup {
+        continue
+      }
+      seen[mapped] = struct{}{}
+      res = append(res, mapped)
+    }
+    return res
+  }
+
   var b strings.Builder
-  b.WriteString("include build.ninja\n\n")
-  b.WriteString("build __musescore_shard: phony")
-  for _, t := range targets {
-    b.WriteString(" $\n  ")
-    b.WriteString(escapeNinjaTarget(t))
+  b.WriteString("build ")
+  b.WriteString(strings.Join(edge.outputs, " "))
+  if len(edge.implicitO) > 0 {
+    b.WriteString(" | ")
+    b.WriteString(strings.Join(edge.implicitO, " "))
+  }
+  b.WriteString(": ")
+  b.WriteString(edge.rule)
+
+  inputs := mapList(edge.inputs)
+  if len(inputs) > 0 {
+    b.WriteString(" ")
+    b.WriteString(strings.Join(inputs, " "))
+  }
+
+  implicits := mapList(edge.implicitI)
+  if len(implicits) > 0 {
+    b.WriteString(" | ")
+    b.WriteString(strings.Join(implicits, " "))
+  }
+
+  orderOnly := mapList(edge.orderOnly)
+  if len(orderOnly) > 0 {
+    b.WriteString(" || ")
+    b.WriteString(strings.Join(orderOnly, " "))
   }
   b.WriteString("\n")
-  return os.WriteFile(path, []byte(b.String()), 0o644)
+  return b.String()
+}
+
+type ninjaStatement struct {
+  raw     string
+  logical string
+}
+
+func splitNinjaStatements(content string) []ninjaStatement {
+  var stmts []ninjaStatement
+  lines := strings.SplitAfter(content, "\n")
+
+  var rawBuf strings.Builder
+  var logBuf strings.Builder
+
+  for _, line := range lines {
+    if line == "" {
+      continue
+    }
+    rawBuf.WriteString(line)
+
+    trimmedNL := strings.TrimRight(line, "\r\n")
+    if hasNinjaLineContinuation(trimmedNL) {
+      withoutDollar := trimmedNL[:len(trimmedNL)-1]
+      if logBuf.Len() > 0 {
+        logBuf.WriteString(strings.TrimLeft(withoutDollar, " \t"))
+      } else {
+        logBuf.WriteString(withoutDollar)
+      }
+      continue
+    }
+
+    if logBuf.Len() > 0 {
+      logBuf.WriteString(strings.TrimLeft(trimmedNL, " \t"))
+    } else {
+      logBuf.WriteString(trimmedNL)
+    }
+
+    stmts = append(stmts, ninjaStatement{
+      raw:     rawBuf.String(),
+      logical: logBuf.String(),
+    })
+    rawBuf.Reset()
+    logBuf.Reset()
+  }
+
+  if rawBuf.Len() > 0 {
+    stmts = append(stmts, ninjaStatement{
+      raw:     rawBuf.String(),
+      logical: logBuf.String(),
+    })
+  }
+  return stmts
+}
+
+func hasNinjaLineContinuation(line string) bool {
+  count := 0
+  for i := len(line) - 1; i >= 0 && line[i] == '$'; i-- {
+    count++
+  }
+  return count%2 == 1
+}
+
+func parseNinjaBuildEdge(logical string) (ninjaEdge, bool) {
+  if !strings.HasPrefix(logical, "build ") {
+    return ninjaEdge{}, false
+  }
+  rest := logical[len("build "):]
+  colonIdx := findUnescapedColon(rest)
+  if colonIdx < 0 {
+    return ninjaEdge{}, false
+  }
+
+  left := rest[:colonIdx]
+  right := strings.TrimSpace(rest[colonIdx+1:])
+
+  outTokens := splitNinjaTokens(left)
+  var outputs []string
+  var implicitO []string
+  inImplicitO := false
+  for _, tok := range outTokens {
+    if tok == "|" {
+      inImplicitO = true
+      continue
+    }
+    if inImplicitO {
+      implicitO = append(implicitO, tok)
+    } else {
+      outputs = append(outputs, tok)
+    }
+  }
+
+  rightTokens := splitNinjaTokens(right)
+  if len(rightTokens) == 0 {
+    return ninjaEdge{}, false
+  }
+  rule := rightTokens[0]
+
+  var inputs []string
+  var implicitI []string
+  var orderOnly []string
+  section := 0
+  for _, tok := range rightTokens[1:] {
+    if tok == "|" {
+      section = 1
+      continue
+    }
+    if tok == "||" {
+      section = 2
+      continue
+    }
+    switch section {
+    case 0:
+      inputs = append(inputs, tok)
+    case 1:
+      implicitI = append(implicitI, tok)
+    case 2:
+      orderOnly = append(orderOnly, tok)
+    }
+  }
+
+  return ninjaEdge{
+    outputs:   outputs,
+    implicitO: implicitO,
+    rule:      rule,
+    inputs:    inputs,
+    implicitI: implicitI,
+    orderOnly: orderOnly,
+  }, true
+}
+
+func findUnescapedColon(s string) int {
+  for i := 0; i < len(s); i++ {
+    if s[i] == '$' && i+1 < len(s) {
+      i++
+      continue
+    }
+    if s[i] == ':' {
+      return i
+    }
+  }
+  return -1
+}
+
+func splitNinjaTokens(s string) []string {
+  var tokens []string
+  var cur strings.Builder
+
+  for i := 0; i < len(s); i++ {
+    ch := s[i]
+    if ch == '$' && i+1 < len(s) {
+      cur.WriteByte(ch)
+      cur.WriteByte(s[i+1])
+      i++
+      continue
+    }
+    if ch == ' ' || ch == '\t' {
+      if cur.Len() > 0 {
+        tokens = append(tokens, cur.String())
+        cur.Reset()
+      }
+      continue
+    }
+    cur.WriteByte(ch)
+  }
+
+  if cur.Len() > 0 {
+    tokens = append(tokens, cur.String())
+  }
+  return tokens
 }
 
 func buildShardNinjaArgs(origArgs []string, shardFile string, phonyTarget string) []string {
