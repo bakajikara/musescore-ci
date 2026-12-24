@@ -357,16 +357,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          go build -ldflags="-s -w" -o "${RUNNER_TEMP}/qmlcachegen-cache.exe" ./cmd/qmlcachegen-cache &
-          PID1=$!
-          go build -ldflags="-s -w" -o "${RUNNER_TEMP}/fbuild-unity-order.exe" ./cmd/fbuild-unity-order &
-          PID2=$!
-          go build -ldflags="-s -w" -o "${RUNNER_TEMP}/fbuild-progress.exe" ./cmd/fbuild-progress &
-          PID3=$!
+          go build -ldflags="-s -w" -o "${RUNNER_TEMP}/" ./cmd/...
           cp ./scripts/resolve_msvc_extra_files.py "${RUNNER_TEMP}/resolve_msvc_extra_files.py"
-          wait "$PID1"
-          wait "$PID2"
-          wait "$PID3"
           ls -lh "${RUNNER_TEMP}/qmlcachegen-cache.exe" "${RUNNER_TEMP}/fbuild-unity-order.exe" "${RUNNER_TEMP}/fbuild-progress.exe"
 
       - name: Install FASTBuild
