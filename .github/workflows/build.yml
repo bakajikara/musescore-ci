@@ -453,7 +453,7 @@ jobs:
               echo "Coordinator finished (${STATE}); shutting down worker."
               break
             fi
-            sleep 10
+            sleep 4
           done
 
       # -----------------------------------------------------------------------
@@ -562,16 +562,17 @@ jobs:
             local repo="$1"
             local sha="$2"
             local dest_posix="$3"
+            shift 3
             mkdir -p "$dest_posix"
             local dest_win
             dest_win="$(cygpath -w "$dest_posix")"
             if curl -fsSL "https://codeload.github.com/${repo}/tar.gz/${sha}" \
-              | "$TAR_EXE" -xzf - --strip-components=1 -C "$dest_win"; then
+              | "$TAR_EXE" -xzf - --strip-components=1 "$@" -C "$dest_win"; then
               return 0
             fi
             curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" \
               "https://api.github.com/repos/${repo}/tarball/${sha}" \
-              | "$TAR_EXE" -xzf - --strip-components=1 -C "$dest_win"
+              | "$TAR_EXE" -xzf - --strip-components=1 "$@" -C "$dest_win"
           }
 
           SUB_MUSE="/d/a/_sub_muse_${GITHUB_RUN_ID}_${RANDOM}"
@@ -579,7 +580,8 @@ jobs:
           rm -rf "$SUB_MUSE" "$SUB_DEPS"
 
           # 1) Download MuseScore + muse + muse_deps tarballs concurrently (skipping dev-docs).
-          download_tarball "$TARGET_REPO" "$COMMIT_SHA" "." &
+          download_tarball "$TARGET_REPO" "$COMMIT_SHA" "." \
+            "--exclude=*/dev-docs/*" &
           PID_MS=$!
 
           PID_MUSE=""
@@ -1161,7 +1163,7 @@ jobs:
               echo "Primary finished (${STATE}); shutting down morphed FBuildWorker."
               break
             fi
-            sleep 5
+            sleep 3
           done
 
       - name: Generate PortableApps launcher

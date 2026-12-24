@@ -127,6 +127,7 @@ def assign_cluster_roles(
     entries: list[dict[str, Any]],
     coordinator_count: int = 1,
     strategy: str = "fastest",
+    total_nodes: int = 0,
 ) -> dict[str, Any]:
     """Assign K coordinators and disjoint speed-balanced worker pools."""
     if not entries:
@@ -163,6 +164,24 @@ def assign_cluster_roles(
         shard_worker_nodes[best_idx].append(int(worker["node"]))
         shard_worker_sums[best_idx] += float(worker["score"])
         worker_to_shard[str(int(worker["node"]))] = best_idx + 1
+
+    # Assign any not-yet-reported nodes (late joiners after fast quorum) as workers.
+    reported_nodes = {int(item["node"]) for item in entries}
+    if total_nodes > len(reported_nodes):
+        median_score = float(ranked[len(ranked) // 2]["score"])
+        for late_node in range(1, total_nodes + 1):
+            if late_node in reported_nodes:
+                continue
+            best_idx = 0
+            best_ratio = (shard_worker_sums[0] + median_score) / coord_caps[0]
+            for idx in range(1, k):
+                ratio = (shard_worker_sums[idx] + median_score) / coord_caps[idx]
+                if ratio < best_ratio:
+                    best_ratio = ratio
+                    best_idx = idx
+            shard_worker_nodes[best_idx].append(late_node)
+            shard_worker_sums[best_idx] += median_score
+            worker_to_shard[str(late_node)] = best_idx + 1
 
     shard_entries: list[dict[str, Any]] = []
     for idx, coord in enumerate(coordinators):
@@ -382,15 +401,15 @@ def run_referee_election(
     state: ElectionState,
     coordinator_count: int = 1,
     strategy: str = "fastest",
-    collect_window_sec: float = 3.0,
-    max_wait_sec: float = 25.0,
-    ack_wait_sec: float = 12.0,
+    collect_window_sec: float = 1.5,
+    max_wait_sec: float = 20.0,
+    ack_wait_sec: float = 10.0,
 ) -> dict[str, Any]:
     """Collect benchmark scores from peers, assign coordinators/workers, and push the decision."""
     scores: dict[int, dict[str, Any]] = {int(self_entry["node"]): self_entry}
     start = time.time()
     first_peer_time: float | None = None
-    quorum = min(total_nodes, max(coordinator_count + 2, int((total_nodes * 4 + 4) // 5)))
+    quorum = min(total_nodes, max(coordinator_count + 3, (total_nodes * 3) // 5))
 
     while True:
         now = time.time()
@@ -402,7 +421,7 @@ def run_referee_election(
             since_first = now - first_peer_time
             if since_first >= collect_window_sec:
                 break
-            if len(scores) >= quorum and since_first >= 1.5:
+            if len(scores) >= quorum and since_first >= 0.4:
                 break
 
         _, peers = get_tailscale_peers(prefix)
@@ -410,7 +429,7 @@ def run_referee_election(
         if pending:
             with concurrent.futures.ThreadPoolExecutor(max_workers=min(20, len(pending))) as pool:
                 future_map = {
-                    pool.submit(http_get_json, ip, port, "/score", 0.8): (node_idx, ip)
+                    pool.submit(http_get_json, ip, port, "/score", 0.6): (node_idx, ip)
                     for node_idx, ip in pending
                 }
                 for fut in concurrent.futures.as_completed(future_map):
@@ -433,10 +452,15 @@ def run_referee_election(
                     )
 
         if len(scores) < total_nodes:
-            time.sleep(0.15)
+            time.sleep(0.1)
 
     ordered = [scores[k] for k in sorted(scores)]
-    assignment = assign_cluster_roles(ordered, coordinator_count=coordinator_count, strategy=strategy)
+    assignment = assign_cluster_roles(
+        ordered,
+        coordinator_count=coordinator_count,
+        strategy=strategy,
+        total_nodes=total_nodes,
+    )
     primary = assignment["coordinators"][0]
     decision: dict[str, Any] = {
         "status": "decided",
@@ -479,10 +503,18 @@ def run_referee_election(
                     state.mark_acked(node_idx)
 
     # Wait briefly for any remaining peers that need to pull /decision before releasing the port.
-    expected_acks = max(0, len(ordered) - 1)
-    ack_deadline = time.time() + ack_wait_sec
+    # If referee itself is a worker and some late joiners haven't polled yet, stay up briefly
+    # (up to 4s) so late workers get the exact decision without delaying any coordinator.
+    self_node = int(self_entry["node"])
+    coord_nodes = {int(c["node"]) for c in assignment["coordinators"]}
+    referee_is_coord = self_node in coord_nodes
+    expected_acks = max(0, (len(ordered) - 1) if referee_is_coord else (total_nodes - 1))
+    effective_wait = ack_wait_sec if referee_is_coord else min(ack_wait_sec, 4.0)
+    ack_deadline = time.time() + effective_wait
     while time.time() < ack_deadline:
         if state.acked_count() >= expected_acks:
+            break
+        if referee_is_coord and state.acked_count() >= max(0, len(ordered) - 1):
             break
         time.sleep(0.1)
 
@@ -587,7 +619,7 @@ def run_participant_election(
                 continue
 
         now = time.time()
-        if (now - start) >= 20.0 and (now - last_api_check) >= 5.0:
+        if (now - start) >= 8.0 and (now - last_api_check) >= 4.0:
             last_api_check = now
             api_decision = detect_leader_via_github_api(total_nodes)
             if api_decision is not None:

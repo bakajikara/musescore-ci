@@ -162,6 +162,21 @@ class TestElectCoordinator(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_assign_cluster_roles_assigns_unreported_late_nodes_as_workers(self) -> None:
+        entries = [
+            {"node": 1, "ip": "100.0.0.1", "score": 280.0, "cpu": "EPYC"},
+            {"node": 2, "ip": "100.0.0.2", "score": 270.0, "cpu": "EPYC"},
+            {"node": 3, "ip": "100.0.0.3", "score": 260.0, "cpu": "EPYC"},
+            {"node": 4, "ip": "100.0.0.4", "score": 250.0, "cpu": "EPYC"},
+            {"node": 5, "ip": "100.0.0.5", "score": 240.0, "cpu": "EPYC"},
+        ]
+        res = elect_coordinator.assign_cluster_roles(entries, coordinator_count=3, total_nodes=8)
+        self.assertEqual([c["node"] for c in res["coordinators"]], [1, 2, 3])
+        all_workers = [w for c in res["coordinators"] for w in c["worker_nodes"]]
+        self.assertEqual(set(all_workers), {4, 5, 6, 7, 8})
+        for late in (6, 7, 8):
+            self.assertIn(str(late), res["worker_to_shard"])
+
 
 if __name__ == "__main__":
     unittest.main()
