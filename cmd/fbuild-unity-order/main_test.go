@@ -1098,6 +1098,14 @@ func TestRewriteBFFEmitsPhase3LinkOnlyBFF(t *testing.T) {
     "  {",
     "    .Targets = { 'libA', 'libB', 'MuseScoreStudio' }",
     "  }",
+    "  VCXProject('print-vcxproj')",
+    "  {",
+    "    .Target = 'libA'",
+    "  }",
+    "  VSSolution('musescore-sln')",
+    "  {",
+    "    .SolutionProjects = { 'print-vcxproj' }",
+    "  }",
     "",
   }, "\n")
 
@@ -1115,7 +1123,7 @@ func TestRewriteBFFEmitsPhase3LinkOnlyBFF(t *testing.T) {
     t.Fatalf("expected 1 phase3 link target, got %d", res.phase3Targets)
   }
   p3 := res.phase3BFFContent
-  for _, forbidden := range []string{"Exec(", "ObjectList(", "Library(", "PreBuildDependencies"} {
+  for _, forbidden := range []string{"Exec(", "ObjectList(", "Library(", "PreBuildDependencies", "VCXProject(", "VSSolution("} {
     if strings.Contains(p3, forbidden) {
       t.Fatalf("phase3 link BFF must not contain %q:\n%s", forbidden, p3)
     }

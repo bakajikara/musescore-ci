@@ -82,8 +82,9 @@ var (
   assignBoolRe    = regexp.MustCompile(`^\s*\.([A-Za-z0-9_]+)\s*=\s*(true|false)\s*$`)
   assignIntRe     = regexp.MustCompile(`^(\s*)\.([A-Za-z0-9_]+)\s*=\s*[0-9]+\s*$`)
   assignArrRe     = regexp.MustCompile(`^(\s*)\.([A-Za-z0-9_]+)\s*=\s*(\{.*)?$`)
-  quotedItemRe    = regexp.MustCompile(`'([^']*)'`)
-  volatileMacroRe = regexp.MustCompile(`\b(?:__DATE__|__TIME__|MUSE_APP_BUILD_NUMBER|CMAKE_BUILD_NUMBER)\b`)
+  quotedItemRe          = regexp.MustCompile(`'([^']*)'`)
+  volatileMacroRe       = regexp.MustCompile(`\b(?:__DATE__|__TIME__|MUSE_APP_BUILD_NUMBER|CMAKE_BUILD_NUMBER)\b`)
+  nonLinkerBlockStartRe = regexp.MustCompile(`^\s*(?:VCXProject|VSSolution|Copy|CopyDir|RemoveDir|Test|CSAssembly|XCodeProject|TextFile|Unity)\s*\(`)
 )
 
 func main() {
@@ -2456,7 +2457,8 @@ func buildPhase3LinkBFF(
       objListStartRe.MatchString(line) ||
       libraryStartRe.MatchString(line) ||
       execStartRe.MatchString(line) ||
-      aliasStartRe.MatchString(line) {
+      aliasStartRe.MatchString(line) ||
+      nonLinkerBlockStartRe.MatchString(line) {
       blockEnd, err := findBlockEnd(outputLines, i+1)
       if err != nil {
         return "", 0, fmt.Errorf("block at line %d: %w", i+1, err)
