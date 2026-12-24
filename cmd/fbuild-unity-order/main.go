@@ -29,6 +29,7 @@ type rewriteOptions struct {
   shardCount            int
   shardIndex            int
   shardWeights          []float64
+  autogenCacheExe       string
 }
 
 type rewriteResult struct {
@@ -44,6 +45,7 @@ type rewriteResult struct {
   exportDepsAliases    int
   decoupledDeps        int
   decoupledExecs       int
+  wrappedAutogenExecs  int
   totalObjects         int
   totalLibraries       int
   shardLibs            []string
@@ -88,10 +90,11 @@ func main() {
   shardIndex := flag.Int("shard-index", 1, "1-based index of this coordinator shard (1 = primary, 2..K = secondary)")
   shardWeightsArg := flag.String("shard-weights", "", "optional comma-separated positive coordinator speed weights for sharding")
   shardManifestOut := flag.String("shard-manifest-out", "", "optional path to write JSON manifest of .lib paths owned by this shard")
+  autogenCacheExe := flag.String("autogen-cache-exe", "", "optional path to autogen-cache wrapper executable for cmake_autogen Exec nodes")
   flag.Parse()
 
   if flag.NArg() != 1 {
-    fmt.Fprintf(os.Stderr, "usage: %s [-msvc-extra-files file] [-stats-out file] [-worker-connection-limit N] [-decouple-compile-libs] [-shard-count K] [-shard-index S] [-shard-weights w1,w2,...] [-shard-manifest-out file] <path-to-fbuild.bff>\n", os.Args[0])
+    fmt.Fprintf(os.Stderr, "usage: %s [-msvc-extra-files file] [-stats-out file] [-worker-connection-limit N] [-decouple-compile-libs] [-shard-count K] [-shard-index S] [-shard-weights w1,w2,...] [-shard-manifest-out file] [-autogen-cache-exe path] <path-to-fbuild.bff>\n", os.Args[0])
     os.Exit(2)
   }
 
@@ -107,6 +110,7 @@ func main() {
     shardCount:            *shardCount,
     shardIndex:            *shardIndex,
     shardWeights:          weights,
+    autogenCacheExe:       strings.TrimSpace(*autogenCacheExe),
   }
   if *extraFilesPath != "" {
     extras, err := readLinesFile(*extraFilesPath)
@@ -167,7 +171,7 @@ func main() {
   }
 
   fmt.Printf(
-    "fbuild-unity-order: materialized %d unity files (%d written) across %d ObjectList blocks; fixed %d ObjectNode refs; updated %d MSVC compilers; emitted %d compile-deps, %d export-codegen, %d export-deps aliases and decoupled %d compile lib deps (%d in Exec); shard=%d/%d (%d libs, %d stubbed); totals=%d objects, %d libs\n",
+    "fbuild-unity-order: materialized %d unity files (%d written) across %d ObjectList blocks; fixed %d ObjectNode refs; updated %d MSVC compilers; emitted %d compile-deps, %d export-codegen, %d export-deps aliases and decoupled %d compile lib deps (%d in Exec); wrapped %d autogen Execs; shard=%d/%d (%d libs, %d stubbed); totals=%d objects, %d libs\n",
     res.unityCount,
     res.writtenFiles,
     res.objectListCount,
@@ -178,6 +182,7 @@ func main() {
     res.exportDepsAliases,
     res.decoupledDeps,
     res.decoupledExecs,
+    res.wrappedAutogenExecs,
     opts.shardIndex,
     opts.shardCount,
     len(res.shardLibs),
@@ -348,6 +353,7 @@ func rewriteBFFWithOptions(content string, bffDir string, opts rewriteOptions) (
   exportDepsAliases := 0
   decoupledDeps := 0
   decoupledExecs := 0
+  wrappedAutogenExecs := 0
   totalLibraries := 0
   stubbedRemoteLibs := 0
 
@@ -467,6 +473,16 @@ func rewriteBFFWithOptions(content string, bffDir string, opts rewriteOptions) (
         decoupledDeps += decoupled
         decoupledExecs += decoupled
       }
+      if opts.autogenCacheExe != "" {
+        var wrapped bool
+        rewritten, wrapped, err = wrapAutogenExecBlock(rewritten, bffDir, opts.autogenCacheExe)
+        if err != nil {
+          return rewriteResult{}, err
+        }
+        if wrapped {
+          wrappedAutogenExecs++
+        }
+      }
       output = append(output, rewritten...)
       i = blockEnd + 1
       continue
@@ -559,6 +575,7 @@ func rewriteBFFWithOptions(content string, bffDir string, opts rewriteOptions) (
     exportDepsAliases:    exportDepsAliases,
     decoupledDeps:        decoupledDeps,
     decoupledExecs:       decoupledExecs,
+    wrappedAutogenExecs:  wrappedAutogenExecs,
     totalObjects:         len(objOwner),
     totalLibraries:       totalLibraries,
     shardLibs:            plan.ownLibs,
@@ -2082,3 +2099,106 @@ func formatBFFArray(indent string, prop string, values []string) []string {
   out = append(out, indent+"}")
   return out
 }
+
+func isCMakeExePath(p string) bool {
+  base := strings.ToLower(pathBase(p))
+  return base == "cmake.exe" || base == "cmake"
+}
+
+func extractBatScriptPath(execArgs string, bffDir string) string {
+  trimmed := strings.TrimSpace(execArgs)
+  lower := strings.ToLower(trimmed)
+  if strings.HasPrefix(lower, "/c ") || strings.HasPrefix(lower, "/c\t") {
+    trimmed = strings.TrimSpace(trimmed[2:])
+  } else if strings.HasPrefix(lower, "/q /c ") {
+    trimmed = strings.TrimSpace(trimmed[5:])
+  }
+  trimmed = strings.Trim(trimmed, `"'`)
+  if !strings.HasSuffix(strings.ToLower(trimmed), ".bat") {
+    return ""
+  }
+  if filepath.IsAbs(trimmed) || isWindowsAbs(trimmed) {
+    return trimmed
+  }
+  return filepath.Join(bffDir, trimmed)
+}
+
+// wrapAutogenExecBlock rewrites cmake -E cmake_autogen invocations either directly in
+// Exec() properties or inside CMake-generated .bat scripts to run via autogenCacheExe.
+func wrapAutogenExecBlock(blockLines []string, bffDir string, autogenCacheExe string) ([]string, bool, error) {
+  execExe := parseStringPropFromBlock(blockLines, "ExecExecutable")
+  execArgs := parseStringPropFromBlock(blockLines, "ExecArguments")
+  if execExe == "" || execArgs == "" {
+    return blockLines, false, nil
+  }
+
+  // Case 1: direct cmake.exe -E cmake_autogen invocation inside Exec().
+  if isCMakeExePath(execExe) && strings.Contains(execArgs, "cmake_autogen") {
+    out := make([]string, len(blockLines))
+    copy(out, blockLines)
+    for i, line := range out {
+      sm := assignStrRe.FindStringSubmatch(line)
+      if sm == nil {
+        continue
+      }
+      indentLen := len(line) - len(strings.TrimLeft(line, " \t"))
+      indent := line[:indentLen]
+      if sm[1] == "ExecExecutable" {
+        out[i] = indent + ".ExecExecutable = '" + autogenCacheExe + "'"
+      } else if sm[1] == "ExecArguments" {
+        out[i] = indent + ".ExecArguments = '\"" + execExe + "\" " + execArgs + "'"
+      }
+    }
+    return out, true, nil
+  }
+
+  // Case 2: cmd.exe /C <script.bat> where the script calls cmake -E cmake_autogen.
+  batPath := extractBatScriptPath(execArgs, bffDir)
+  if batPath == "" {
+    return blockLines, false, nil
+  }
+  raw, err := os.ReadFile(batPath)
+  if err != nil {
+    return blockLines, false, nil
+  }
+  text := string(raw)
+  if !strings.Contains(text, "cmake_autogen") || strings.Contains(text, autogenCacheExe) {
+    return blockLines, false, nil
+  }
+
+  crlf := strings.Contains(text, "\r\n")
+  norm := strings.ReplaceAll(text, "\r\n", "\n")
+  lines := strings.Split(norm, "\n")
+  changed := false
+  for i, line := range lines {
+    if !strings.Contains(line, "cmake_autogen") {
+      continue
+    }
+    if !strings.Contains(line, "-E cmake_autogen") && !strings.Contains(line, "-E  cmake_autogen") {
+      continue
+    }
+    leadingLen := len(line) - len(strings.TrimLeft(line, " \t"))
+    prefix := line[:leadingLen]
+    rest := line[leadingLen:]
+    // Preserve optional "call " prefix on Windows batch commands.
+    if len(rest) >= 5 && strings.EqualFold(rest[:5], "call ") {
+      prefix += rest[:5]
+      rest = rest[5:]
+    }
+    lines[i] = prefix + `"` + autogenCacheExe + `" ` + rest
+    changed = true
+  }
+  if !changed {
+    return blockLines, false, nil
+  }
+
+  sep := "\n"
+  if crlf {
+    sep = "\r\n"
+  }
+  if err := os.WriteFile(batPath, []byte(strings.Join(lines, sep)), 0644); err != nil {
+    return nil, false, fmt.Errorf("update autogen script %s: %w", batPath, err)
+  }
+  return blockLines, true, nil
+}
+

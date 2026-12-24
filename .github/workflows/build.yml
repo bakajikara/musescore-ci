@@ -1,5 +1,5 @@
 name: Windows Portable Build
-run-name: "${{ github.event_name == 'schedule' && 'Warmup: musescore/MuseScore@main' || format('{0}@{1} ({2}n/K{3}-{4}{5})', inputs.repository || format('{0}/MuseScore', github.repository_owner), inputs.ref, inputs.nodes || '20', inputs.coordinators || '3', inputs.coordinator_strategy || 'fastest', (inputs.clean_cache || inputs.skip_fbuild_cache) && ', cold' || '') }}"
+run-name: "${{ github.event_name == 'schedule' && 'Warmup: musescore/MuseScore@main' || format('{0}@{1} ({2}n/K{3}{4})', inputs.repository || format('{0}/MuseScore', github.repository_owner), inputs.ref, inputs.nodes || '20', inputs.coordinators || '3', (inputs.clean_cache || inputs.skip_fbuild_cache) && ', cold' || '') }}"
 
 on:
   schedule:
@@ -43,14 +43,6 @@ on:
           - "5"
           - "1"
         required: false
-      coordinator_strategy:
-        description: "Coordinator selection strategy (fastest = top K VMs, mid = reserve top K VMs for Workers)"
-        type: choice
-        default: "fastest"
-        options:
-          - "fastest"
-          - "mid"
-        required: false
       base_ref:
         description: "Fallback cache base branch (blank = auto from Qt version)"
         type: string
@@ -62,12 +54,12 @@ on:
         default: ""
         required: false
       clean_cache:
-        description: "Skip restoring FASTBuild and qmlcachegen caches"
+        description: "Skip restoring FASTBuild, qmlcachegen, and autogen caches"
         type: boolean
         default: false
         required: false
       skip_fbuild_cache:
-        description: "Skip restoring FASTBuild C++ object cache only (keep qmlcachegen cache)"
+        description: "Skip restoring FASTBuild C++ object cache only (keep qmlcachegen and autogen caches)"
         type: boolean
         default: false
         required: false
@@ -83,6 +75,7 @@ concurrency:
 env:
   QT_BASE_DIR: D:\a\Qt
   QMLCACHE_DIR: D:\a\.qmlcachegen-cache
+  AUTOGEN_CACHE_DIR: D:\a\.autogen-cache
   FBUILD_CACHE_DIR: D:\a\.fbuild-cache
   FASTBUILD_TEMP_PATH: D:\a\.fbtmp
   FASTBUILD_VERSION: "1.21"
@@ -108,7 +101,6 @@ jobs:
       dist_enabled: ${{ steps.resolve.outputs.dist_enabled }}
       total_nodes: ${{ steps.resolve.outputs.total_nodes }}
       coordinator_count: ${{ steps.resolve.outputs.coordinator_count }}
-      coordinator_strategy: ${{ steps.resolve.outputs.coordinator_strategy }}
       worker_count: ${{ steps.resolve.outputs.worker_count }}
       node_matrix: ${{ steps.resolve.outputs.node_matrix }}
     steps:
@@ -121,7 +113,6 @@ jobs:
           INPUT_REF: ${{ inputs.ref }}
           INPUT_NODES: ${{ inputs.nodes }}
           INPUT_COORDINATORS: ${{ inputs.coordinators }}
-          INPUT_COORDINATOR_STRATEGY: ${{ inputs.coordinator_strategy }}
           INPUT_BASE_REF: ${{ inputs.base_ref }}
           INPUT_QT_VERSION: ${{ inputs.qt_version }}
           HAS_TAILSCALE: ${{ secrets.TS_OAUTH_CLIENT_ID != '' && secrets.TS_OAUTH_SECRET != '' }}
@@ -134,7 +125,6 @@ jobs:
             TARGET_REF="main"
             REQUESTED_NODES="20"
             REQUESTED_COORDS="3"
-            COORD_STRATEGY="fastest"
           else
             IS_WARMUP="false"
             if [ -n "$INPUT_REPO" ]; then
@@ -145,7 +135,6 @@ jobs:
             TARGET_REF="$INPUT_REF"
             REQUESTED_NODES="${INPUT_NODES:-20}"
             REQUESTED_COORDS="${INPUT_COORDINATORS:-3}"
-            COORD_STRATEGY="${INPUT_COORDINATOR_STRATEGY:-fastest}"
           fi
 
           RAW_BUILD_NUM="$(date -u +%y%m%d%H%M)"
@@ -272,13 +261,12 @@ jobs:
             echo "dist_enabled=${DIST_ENABLED}"
             echo "total_nodes=${TOTAL_NODES}"
             echo "coordinator_count=${COORDINATOR_COUNT}"
-            echo "coordinator_strategy=${COORD_STRATEGY}"
             echo "worker_count=${WORKER_COUNT}"
             echo "node_matrix=${NODE_MATRIX}"
           } >> "$GITHUB_OUTPUT"
 
           echo "Target: ${TARGET_REPO}@${TARGET_REF} (${SHORT_SHA}), Qt ${QT_VERSION}, base_ref=${BASE_REF}, should_build=${SHOULD_BUILD}"
-          echo "Cluster: dist=${DIST_ENABLED}, total_nodes=${TOTAL_NODES}, coordinators=${COORDINATOR_COUNT} (${COORD_STRATEGY}), workers=${WORKER_COUNT}, tailscale_secrets=${HAS_TAILSCALE}"
+          echo "Cluster: dist=${DIST_ENABLED}, total_nodes=${TOTAL_NODES}, coordinators=${COORDINATOR_COUNT}, workers=${WORKER_COUNT}, tailscale_secrets=${HAS_TAILSCALE}"
 
   node:
     name: node (${{ matrix.node }}/${{ needs.prepare.outputs.total_nodes }})
@@ -312,7 +300,6 @@ jobs:
           NODE_INDEX: ${{ matrix.node }}
           TOTAL_NODES: ${{ needs.prepare.outputs.total_nodes }}
           COORDINATOR_COUNT: ${{ needs.prepare.outputs.coordinator_count }}
-          COORDINATOR_STRATEGY: ${{ needs.prepare.outputs.coordinator_strategy }}
           NODE_PREFIX: fbn-${{ github.run_id }}-${{ github.run_attempt }}-
           ELECTION_BENCH_SECONDS: "2.0"
         run: |
@@ -333,6 +320,7 @@ jobs:
               echo "primary_job_name=node (1/1)"
               echo "assigned_coord_job_name=node (1/1)"
               echo "assigned_worker_hosts="
+              echo "other_secondary_ips="
               echo "secondary_job_names="
               echo "self_score=0"
               echo "leader_score=0"
@@ -563,10 +551,20 @@ jobs:
           cp "${RUNNER_TEMP}/qmlcachegen-cache.exe" "${QT_BIN_POSIX}/qmlcachegen.exe"
 
           BIN_HASH=$(sha256sum "${QT_BIN_POSIX}/qmlcachegen.real.exe" | awk '{print $1}')
+          MOC_HASH=""
+          if [ -f "${QT_BIN_POSIX}/moc.exe" ]; then
+            MOC_HASH=$(sha256sum "${QT_BIN_POSIX}/moc.exe" | awk '{print $1}')
+          fi
+          UIC_HASH=""
+          if [ -f "${QT_BIN_POSIX}/uic.exe" ]; then
+            UIC_HASH=$(sha256sum "${QT_BIN_POSIX}/uic.exe" | awk '{print $1}')
+          fi
           STATS_WIN="$(cygpath -w "${RUNNER_TEMP}/qmlcachegen-stats.log")"
+          AUTOGEN_STATS_WIN="$(cygpath -w "${RUNNER_TEMP}/autogen-stats.log")"
           REAL_WIN="$(cygpath -w "${QT_BIN_POSIX}/qmlcachegen.real.exe")"
 
           mkdir -p "$(cygpath -u "$QMLCACHE_DIR")"
+          mkdir -p "$(cygpath -u "$AUTOGEN_CACHE_DIR")"
           mkdir -p "$(cygpath -u "$FBUILD_CACHE_DIR")"
           mkdir -p "$(cygpath -u "$FASTBUILD_TEMP_PATH")"
 
@@ -577,6 +575,11 @@ jobs:
             echo "QMLCACHEGEN_QT_ROOT=${QT_ROOT_WIN}"
             echo "QMLCACHEGEN_BASE_DIR=${GITHUB_WORKSPACE}"
             echo "QMLCACHEGEN_BIN_HASH=${BIN_HASH}"
+            echo "AUTOGEN_CACHE_DIR=${AUTOGEN_CACHE_DIR}"
+            echo "AUTOGEN_STATS_FILE=${AUTOGEN_STATS_WIN}"
+            echo "AUTOGEN_QT_ROOT=${QT_ROOT_WIN}"
+            echo "AUTOGEN_MOC_HASH=${MOC_HASH}"
+            echo "AUTOGEN_UIC_HASH=${UIC_HASH}"
           } >> "$GITHUB_ENV"
 
       - name: Restore FASTBuild cache
@@ -600,6 +603,17 @@ jobs:
           restore-keys: |
             qmlcache-win-qt${{ needs.prepare.outputs.qt_version }}-${{ needs.prepare.outputs.branch_slug }}-
             qmlcache-win-qt${{ needs.prepare.outputs.qt_version }}-${{ needs.prepare.outputs.base_ref }}-
+
+      - name: Restore autogen cache
+        id: restore-autogen
+        if: steps.elect.outputs.role == 'coordinator' && inputs.clean_cache != true
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.AUTOGEN_CACHE_DIR }}
+          key: autogen-win-qt${{ needs.prepare.outputs.qt_version }}-${{ needs.prepare.outputs.branch_slug }}-${{ needs.prepare.outputs.short_sha }}-
+          restore-keys: |
+            autogen-win-qt${{ needs.prepare.outputs.qt_version }}-${{ needs.prepare.outputs.branch_slug }}-
+            autogen-win-qt${{ needs.prepare.outputs.qt_version }}-${{ needs.prepare.outputs.base_ref }}-
 
       - name: Setup Windows build environment
         if: steps.elect.outputs.role == 'coordinator'
@@ -628,6 +642,7 @@ jobs:
         env:
           EXPECTED_WORKERS: ${{ needs.prepare.outputs.worker_count }}
           ASSIGNED_WORKER_HOSTS: ${{ steps.elect.outputs.assigned_worker_hosts }}
+          OTHER_SECONDARY_IPS: ${{ steps.elect.outputs.other_secondary_ips }}
           SHARD_COUNT: ${{ steps.elect.outputs.shard_count }}
           NODE_PREFIX: fbn-${{ github.run_id }}-${{ github.run_attempt }}-
           SELF_HOSTNAME: fbn-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.node }}
@@ -646,8 +661,9 @@ jobs:
           assigned_raw = os.environ.get("ASSIGNED_WORKER_HOSTS", "").strip()
           assigned_order = [h.strip().lower() for h in assigned_raw.split(",") if h.strip()]
           assigned_set = set(assigned_order)
+          extra_sec_ips = [ip.strip() for ip in os.environ.get("OTHER_SECONDARY_IPS", "").split(",") if ip.strip()]
 
-          if shard_count > 1 and not assigned_order:
+          if shard_count > 1 and not assigned_order and not extra_sec_ips:
               print("No workers assigned to this shard; building locally on coordinator.")
               sys.exit(0)
 
@@ -671,7 +687,7 @@ jobs:
           start = time.time()
           deadline = start + 120.0
           ready: dict[str, str] = {}
-          while time.time() < deadline:
+          while expected > 0 and time.time() < deadline:
               out = subprocess.check_output([ts, "status", "--json"], text=True)
               status = json.loads(out)
               peers = status.get("Peer") or {}
@@ -689,18 +705,24 @@ jobs:
                   break
               time.sleep(1.0)
 
-          if not ready:
-              print("::warning::No FASTBuild workers reachable; falling back to local build")
-              sys.exit(0)
-
           if assigned_order:
               # Preserve fastest-first worker order assigned by elect_coordinator.py.
               ordered_ips = [ready[h] for h in assigned_order if h in ready]
           else:
               ordered_ips = [ready[h] for h in sorted(ready)]
 
+          # Append other Secondary coordinator IPs so FASTBuild connects as soon as
+          # finished Secondaries morph into FBuildWorker.exe.
+          for ip in extra_sec_ips:
+              if ip not in ordered_ips:
+                  ordered_ips.append(ip)
+
+          if not ordered_ips:
+              print("::warning::No FASTBuild workers reachable; falling back to local build")
+              sys.exit(0)
+
           workers_env = ";".join(ordered_ips)
-          print(f"Discovered {len(ordered_ips)}/{expected} workers in {time.time() - start:.1f}s: {workers_env}")
+          print(f"Discovered {len(ready)}/{expected} workers (+{len(extra_sec_ips)} secondary overflow) in {time.time() - start:.1f}s: {workers_env}")
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as fh:
               fh.write(f"FASTBUILD_WORKERS={workers_env}\n")
           PY
@@ -769,6 +791,7 @@ jobs:
             -msvc-extra-files "%RUNNER_TEMP%\msvc-extra-files.txt" ^
             -worker-connection-limit 32 ^
             -decouple-compile-libs ^
+            -autogen-cache-exe "%RUNNER_TEMP%\autogen-cache.exe" ^
             -shard-count %SHARD_COUNT% ^
             -shard-index %SHARD_INDEX% ^
             -shard-weights "%SHARD_WEIGHTS%" ^
@@ -802,6 +825,7 @@ jobs:
             --build-dir "%CD%" ^
             --fbuild-cache-dir "%FBUILD_CACHE_DIR%" ^
             --qmlcache-dir "%QMLCACHE_DIR%" ^
+            --autogen-cache-dir "%AUTOGEN_CACHE_DIR%" ^
             --libs-done-file "%LIBS_DONE%" ^
             --cache-done-file "%CACHE_DONE%" > "%SYNC_LOG%" 2>&1
 
@@ -831,7 +855,7 @@ jobs:
 
           :BUILD_SECONDARY
           SET CACHE_SNAP=%RUNNER_TEMP%\cache-snap.json
-          python3 "%RUNNER_TEMP%\shard_sync.py" --mode snapshot-cache --fbuild-cache-dir "%FBUILD_CACHE_DIR%" --qmlcache-dir "%QMLCACHE_DIR%" --snapshot "%CACHE_SNAP%" || exit /b 1
+          python3 "%RUNNER_TEMP%\shard_sync.py" --mode snapshot-cache --fbuild-cache-dir "%FBUILD_CACHE_DIR%" --qmlcache-dir "%QMLCACHE_DIR%" --autogen-cache-dir "%AUTOGEN_CACHE_DIR%" --snapshot "%CACHE_SNAP%" || exit /b 1
 
           ECHO === Secondary Shard %SHARD_INDEX%/%SHARD_COUNT%: Building shard_%SHARD_INDEX% ===
           IF DEFINED FASTBUILD_WORKERS (
@@ -844,9 +868,68 @@ jobs:
           python3 "%RUNNER_TEMP%\shard_sync.py" --mode send-libs --primary-ip "%PRIMARY_IP%" --port %FASTBUILD_PORT% --shard %SHARD_INDEX% --manifest "%RUNNER_TEMP%\shard-manifest.json" --build-dir "%CD%" --timeout 180 || exit /b 1
 
           ECHO === Secondary Shard %SHARD_INDEX%: Uploading new cache entries to Primary (%PRIMARY_IP%) ===
-          python3 "%RUNNER_TEMP%\shard_sync.py" --mode send-cache --primary-ip "%PRIMARY_IP%" --port %FASTBUILD_PORT% --shard %SHARD_INDEX% --snapshot "%CACHE_SNAP%" --fbuild-cache-dir "%FBUILD_CACHE_DIR%" --qmlcache-dir "%QMLCACHE_DIR%" --timeout 90 || ECHO Warning: cache delta upload skipped
+          python3 "%RUNNER_TEMP%\shard_sync.py" --mode send-cache --primary-ip "%PRIMARY_IP%" --port %FASTBUILD_PORT% --shard %SHARD_INDEX% --snapshot "%CACHE_SNAP%" --fbuild-cache-dir "%FBUILD_CACHE_DIR%" --qmlcache-dir "%QMLCACHE_DIR%" --autogen-cache-dir "%AUTOGEN_CACHE_DIR%" --timeout 90 || ECHO Warning: cache delta upload skipped
 
           :BUILD_DONE
+
+      - name: Help remaining coordinators as FBuildWorker
+        if: steps.elect.outputs.role == 'coordinator' && steps.elect.outputs.is_primary != 'true' && needs.prepare.outputs.dist_enabled == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_JOB_NAME: ${{ steps.elect.outputs.primary_job_name }}
+          BUILD_STEP_NAME: Configure and build with FASTBuild
+        run: |
+          set -euo pipefail
+
+          check_primary() {
+            gh api \
+              "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}/jobs?per_page=100" \
+              2>/dev/null \
+              | jq -r --arg job "$BUILD_JOB_NAME" --arg step "$BUILD_STEP_NAME" '
+                (.jobs // [] | map(select(.name == $job)) | .[0]) as $j
+                | if $j == null then "pending"
+                  elif $j.status == "completed" then "done:job:" + ($j.conclusion // "unknown")
+                  elif (($j.steps // [] | map(select(.name == $step and .status == "completed")) | length) > 0) then "done:step"
+                  else "running"
+                  end
+              ' 2>/dev/null | tr -d '\r' || echo "api_error"
+          }
+
+          STATE=$(check_primary)
+          if [[ "$STATE" == done:* ]]; then
+            echo "Primary already finished (${STATE}); skipping FBuildWorker morph."
+            exit 0
+          fi
+
+          TEMP_POSIX="$(cygpath -u "${RUNNER_TEMP}")"
+          FBUILD_WORKER_EXE=$(find "${TEMP_POSIX}/fastbuild" -iname "FBuildWorker.exe" -print -quit)
+          if [ -z "$FBUILD_WORKER_EXE" ]; then
+            echo "FBuildWorker.exe not found; exiting."
+            exit 0
+          fi
+
+          LOG_FILE="${TEMP_POSIX}/fbuildworker-secondary.log"
+          cleanup() {
+            taskkill //F //IM FBuildWorker.exe >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          echo "Secondary shard finished early; morphing into FBuildWorker to help remaining coordinators..."
+          "$FBUILD_WORKER_EXE" -console -cpus=100% -mode=dedicated -nosubprocess > "$LOG_FILE" 2>&1 &
+          WORKER_PID=$!
+
+          while true; do
+            if ! kill -0 "$WORKER_PID" 2>/dev/null; then
+              break
+            fi
+            STATE=$(check_primary)
+            if [[ "$STATE" == done:* ]]; then
+              echo "Primary finished (${STATE}); shutting down morphed FBuildWorker."
+              break
+            fi
+            sleep 10
+          done
 
       - name: Generate PortableApps launcher
         if: steps.elect.outputs.is_primary == 'true' && needs.prepare.outputs.is_warmup != 'true'
@@ -875,21 +958,27 @@ jobs:
           SHORT_SHA: ${{ needs.prepare.outputs.short_sha }}
           RESTORED_FBUILD: ${{ steps.restore-fbuild.outputs.cache-matched-key }}
           RESTORED_QMLCACHE: ${{ steps.restore-qmlcache.outputs.cache-matched-key }}
+          RESTORED_AUTOGEN: ${{ steps.restore-autogen.outputs.cache-matched-key }}
         run: |
           set -euo pipefail
           if [ -f "build.release/fbuild.bff" ]; then
             FBuild.exe -config build.release/fbuild.bff -cachetrim 512 || true
           fi
           "${RUNNER_TEMP}/qmlcachegen-cache.exe" --qmlcachegen-cache-prune --max-mb 256 || true
+          "${RUNNER_TEMP}/autogen-cache.exe" --autogen-cache-prune --max-mb 256 || true
 
           QML_STATS=$("${RUNNER_TEMP}/qmlcachegen-cache.exe" --qmlcachegen-cache-stats | tr -d '\r' || echo "n/a")
+          AUTOGEN_STATS=$("${RUNNER_TEMP}/autogen-cache.exe" --autogen-cache-stats | tr -d '\r' || echo "n/a")
           echo "$QML_STATS"
+          echo "$AUTOGEN_STATS"
 
           FBUILD_POSIX="$(cygpath -u "$FBUILD_CACHE_DIR")"
           QMLCACHE_POSIX="$(cygpath -u "$QMLCACHE_DIR")"
+          AUTOGEN_POSIX="$(cygpath -u "$AUTOGEN_CACHE_DIR")"
           FBUILD_SIZE=$(du -sh "$FBUILD_POSIX" 2>/dev/null | awk '{print $1}' || echo "0")
           FBUILD_COUNT=$(find "$FBUILD_POSIX" -type f 2>/dev/null | wc -l | tr -d ' ')
           QMLCACHE_FILES=$(find "$QMLCACHE_POSIX" -name "*.meta.json" -type f 2>/dev/null | wc -l | tr -d ' ')
+          AUTOGEN_FILES=$(find "$AUTOGEN_POSIX" -name "*.meta.json" -type f 2>/dev/null | wc -l | tr -d ' ')
           FBUILD_BEFORE="${FBUILD_COUNT_BEFORE:-0}"
           FBUILD_DELTA=$((FBUILD_COUNT - FBUILD_BEFORE))
           echo "FASTBuild cache: ${FBUILD_COUNT} files (${FBUILD_SIZE}, delta=${FBUILD_DELTA})"
@@ -913,21 +1002,34 @@ jobs:
             fi
           fi
 
-          echo "Cache save decisions: save_fbuild=${SAVE_FBUILD}, save_qmlcache=${SAVE_QMLCACHE}"
+          AUTOGEN_MISSES=$(printf '%s' "$AUTOGEN_STATS" | sed -nE 's/.*, ([0-9]+) misses.*/\1/p')
+          if [ -z "$AUTOGEN_MISSES" ]; then
+            AUTOGEN_MISSES="1"
+          fi
+          SAVE_AUTOGEN="false"
+          if [ "$AUTOGEN_FILES" -gt 0 ]; then
+            if [ -z "$RESTORED_AUTOGEN" ] || [ "$AUTOGEN_MISSES" -gt 0 ]; then
+              SAVE_AUTOGEN="true"
+            fi
+          fi
+
+          echo "Cache save decisions: save_fbuild=${SAVE_FBUILD}, save_qmlcache=${SAVE_QMLCACHE}, save_autogen=${SAVE_AUTOGEN}"
 
           {
             echo "### Build Summary"
             echo "- Target: \`${{ needs.prepare.outputs.repository }}@${{ needs.prepare.outputs.ref }}\` (\`${{ needs.prepare.outputs.short_sha }}\`)"
-            echo "- Cluster: \`${{ needs.prepare.outputs.total_nodes }}\` nodes (distributed: \`${{ needs.prepare.outputs.dist_enabled }}\`, coordinators: \`${{ steps.elect.outputs.shard_count }}\`, strategy: \`${{ steps.elect.outputs.strategy }}\`, primary: \`${{ steps.elect.outputs.primary_job_name }}\`)"
+            echo "- Cluster: \`${{ needs.prepare.outputs.total_nodes }}\` nodes (distributed: \`${{ needs.prepare.outputs.dist_enabled }}\`, coordinators: \`${{ steps.elect.outputs.shard_count }}\`, primary: \`${{ steps.elect.outputs.primary_job_name }}\`)"
             echo "- Qt: \`${{ needs.prepare.outputs.qt_version }}\` (cache hit: \`${{ steps.restore-qt.outputs.cache-hit || 'false' }}\`)"
             echo "- FASTBuild cache: restored \`${RESTORED_FBUILD:-none}\`, total \`${FBUILD_COUNT}\` files (\`${FBUILD_SIZE}\`, delta \`${FBUILD_DELTA}\`, save: \`${SAVE_FBUILD}\`)"
             echo "- ${QML_STATS} (restored \`${RESTORED_QMLCACHE:-none}\`, save: \`${SAVE_QMLCACHE}\`)"
+            echo "- ${AUTOGEN_STATS} (restored \`${RESTORED_AUTOGEN:-none}\`, save: \`${SAVE_AUTOGEN}\`)"
           } >> "$GITHUB_STEP_SUMMARY"
 
           {
             echo "TS=$(date -u +"%Y%m%d-%H%M%S")"
             echo "save_fbuild=${SAVE_FBUILD}"
             echo "save_qmlcache=${SAVE_QMLCACHE}"
+            echo "save_autogen=${SAVE_AUTOGEN}"
           } >> "$GITHUB_OUTPUT"
 
       - name: Save FASTBuild cache
@@ -944,8 +1046,15 @@ jobs:
           path: ${{ env.QMLCACHE_DIR }}
           key: qmlcache-win-qt${{ needs.prepare.outputs.qt_version }}-${{ needs.prepare.outputs.branch_slug }}-${{ needs.prepare.outputs.short_sha }}-${{ steps.prepare-save.outputs.TS }}
 
+      - name: Save autogen cache
+        if: always() && steps.elect.outputs.is_primary == 'true' && steps.prepare-save.outputs.save_autogen == 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.AUTOGEN_CACHE_DIR }}
+          key: autogen-win-qt${{ needs.prepare.outputs.qt_version }}-${{ needs.prepare.outputs.branch_slug }}-${{ needs.prepare.outputs.short_sha }}-${{ steps.prepare-save.outputs.TS }}
+
       - name: Clean up superseded caches
-        if: always() && steps.elect.outputs.is_primary == 'true' && (steps.prepare-save.outputs.save_fbuild == 'true' || steps.prepare-save.outputs.save_qmlcache == 'true')
+        if: always() && steps.elect.outputs.is_primary == 'true' && (steps.prepare-save.outputs.save_fbuild == 'true' || steps.prepare-save.outputs.save_qmlcache == 'true' || steps.prepare-save.outputs.save_autogen == 'true')
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -956,7 +1065,7 @@ jobs:
 
           # Keep only the newest entry per (cache_type, qt_version, branch_slug).
           DELETE_IDS=$(printf '%s' "$CACHES" | jq -r '
-            map(select(.key | test("^(fbuild-win-qt[^-]+-std|qmlcache-win-qt[^-]+)-.+-[0-9a-f]{12}-[0-9]{8}-[0-9]{6}$")))
+            map(select(.key | test("^(fbuild-win-qt[^-]+-std|qmlcache-win-qt[^-]+|autogen-win-qt[^-]+)-.+-[0-9a-f]{12}-[0-9]{8}-[0-9]{6}$")))
             | map(. + {
                 group: (.key | sub("-[0-9a-f]{12}-[0-9]{8}-[0-9]{6}$"; ""))
               })

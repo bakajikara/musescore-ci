@@ -206,6 +206,7 @@ def start_sync_server(
     fbuild_cache_dir: str,
     qmlcache_dir: str,
     state: SyncState,
+    autogen_cache_dir: str = "",
 ) -> ReusableThreadingHTTPServer:
     """Start the Primary HTTP receiver listening on TCP port."""
     shutdown_flag = threading.Event()
@@ -275,6 +276,8 @@ def start_sync_server(
                         dest_map["fbuild"] = fbuild_cache_dir
                     if qmlcache_dir:
                         dest_map["qmlcache"] = qmlcache_dir
+                    if autogen_cache_dir:
+                        dest_map["autogen"] = autogen_cache_dir
                     files, total_bytes = extract_tar_stream(
                         stream=self.rfile,
                         content_length=content_length,
@@ -425,11 +428,17 @@ def list_relative_files(root_dir: str) -> set[str]:
     return result
 
 
-def snapshot_cache(fbuild_cache_dir: str, qmlcache_dir: str, out_path: str) -> None:
+def snapshot_cache(
+    fbuild_cache_dir: str,
+    qmlcache_dir: str,
+    out_path: str,
+    autogen_cache_dir: str = "",
+) -> None:
     """Save the set of existing cache files prior to running FBuild."""
     payload = {
         "fbuild": sorted(list_relative_files(fbuild_cache_dir)),
         "qmlcache": sorted(list_relative_files(qmlcache_dir)),
+        "autogen": sorted(list_relative_files(autogen_cache_dir)),
     }
     write_marker(out_path, payload)
 
@@ -442,18 +451,22 @@ def send_cache_delta(
     fbuild_cache_dir: str,
     qmlcache_dir: str,
     retry_sec: float = 60.0,
+    autogen_cache_dir: str = "",
 ) -> dict[str, Any]:
-    """Upload only newly created FASTBuild and qmlcachegen cache files to Primary."""
+    """Upload only newly created FASTBuild, qmlcachegen, and autogen cache files to Primary."""
     before_fbuild: set[str] = set()
     before_qml: set[str] = set()
+    before_autogen: set[str] = set()
     if snapshot_path and os.path.isfile(snapshot_path):
         with open(snapshot_path, "r", encoding="utf-8") as fh:
             snap = json.load(fh)
         before_fbuild = set(snap.get("fbuild") or [])
         before_qml = set(snap.get("qmlcache") or [])
+        before_autogen = set(snap.get("autogen") or [])
 
     new_fbuild = sorted(list_relative_files(fbuild_cache_dir) - before_fbuild)
     new_qml = sorted(list_relative_files(qmlcache_dir) - before_qml)
+    new_autogen = sorted(list_relative_files(autogen_cache_dir) - before_autogen)
 
     t0 = time.monotonic()
     with tempfile.NamedTemporaryFile(prefix=f"shard{shard_idx}-cache-", suffix=".tar", delete=False) as tmp:
@@ -471,6 +484,11 @@ def send_cache_delta(
                 full = os.path.join(qmlcache_dir, *rel.split("/"))
                 if os.path.isfile(full):
                     tf.add(full, arcname=f"qmlcache/{rel}", recursive=False)
+                    added += 1
+            for rel in new_autogen:
+                full = os.path.join(autogen_cache_dir, *rel.split("/"))
+                if os.path.isfile(full):
+                    tf.add(full, arcname=f"autogen/{rel}", recursive=False)
                     added += 1
 
         tar_mb = os.path.getsize(tar_path) / (1024 * 1024)
@@ -608,6 +626,7 @@ def main() -> int:
     parser.add_argument("--build-dir", default="")
     parser.add_argument("--fbuild-cache-dir", default="")
     parser.add_argument("--qmlcache-dir", default="")
+    parser.add_argument("--autogen-cache-dir", default="")
     parser.add_argument("--manifest", default="")
     parser.add_argument("--snapshot", default="")
     parser.add_argument("--libs-done-file", default="")
@@ -629,6 +648,7 @@ def main() -> int:
             fbuild_cache_dir=args.fbuild_cache_dir,
             qmlcache_dir=args.qmlcache_dir,
             state=state,
+            autogen_cache_dir=args.autogen_cache_dir,
         )
         print(
             f"Primary shard sync receiver listening on TCP {args.port} "
@@ -669,6 +689,7 @@ def main() -> int:
             fbuild_cache_dir=args.fbuild_cache_dir,
             qmlcache_dir=args.qmlcache_dir,
             out_path=args.snapshot,
+            autogen_cache_dir=args.autogen_cache_dir,
         )
         return 0
 
@@ -681,6 +702,7 @@ def main() -> int:
             fbuild_cache_dir=args.fbuild_cache_dir,
             qmlcache_dir=args.qmlcache_dir,
             retry_sec=args.timeout,
+            autogen_cache_dir=args.autogen_cache_dir,
         )
         return 0
 

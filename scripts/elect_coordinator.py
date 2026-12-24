@@ -668,6 +668,13 @@ def resolve_node_outputs(
             format_node_hostname(prefix, w_node, total_nodes)
             for w_node in ordered_workers
         )
+        # List other Secondary coordinator IPs (never Primary, whose TCP 31264 runs shard_sync)
+        # so active coordinators automatically use finished Secondaries once they start FBuildWorker.
+        other_secondary_ips = ",".join(
+            str(other["ip"])
+            for other in coordinators
+            if int(other["shard_index"]) > 1 and int(other["node"]) != node_idx and other.get("ip")
+        )
     else:
         role = "worker"
         shard_index = 0
@@ -677,6 +684,7 @@ def resolve_node_outputs(
         assigned_coord = coord_by_shard.get(assigned_shard, primary)
         assigned_coord_job_name = format_node_job_name(int(assigned_coord["node"]), total_nodes)
         assigned_worker_hosts = ""
+        other_secondary_ips = ""
 
     return {
         "role": role,
@@ -692,6 +700,7 @@ def resolve_node_outputs(
         "primary_job_name": primary_job_name,
         "assigned_coord_job_name": assigned_coord_job_name,
         "assigned_worker_hosts": assigned_worker_hosts,
+        "other_secondary_ips": other_secondary_ips,
         "secondary_job_names": secondary_job_names,
         "self_score": f"{self_score:.2f}",
         "leader_score": f"{float(primary.get('score') or 0.0):.2f}",
@@ -750,23 +759,6 @@ def main() -> int:
 
     if outputs["is_primary"] == "true":
         write_summary(decision, total_nodes)
-        coordinators = decision.get("coordinators") or []
-        if len(coordinators) > 1:
-            summary_str = ", ".join(
-                f"Shard {c['shard_index']}: {format_node_job_name(int(c['node']), total_nodes)} "
-                f"({float(c['score']):.2f} MB/s)"
-                for c in coordinators
-            )
-            print(
-                f"::notice title=Selected Coordinators ({outputs['strategy']})::{summary_str}",
-                flush=True,
-            )
-        else:
-            print(
-                f"::notice title=Selected Coordinator::{outputs['primary_job_name']} "
-                f"({float(decision['leader_score']):.2f} MB/s, {decision.get('leader_cpu', 'unknown')})",
-                flush=True,
-            )
 
     gh_output = os.environ.get("GITHUB_OUTPUT")
     if gh_output:

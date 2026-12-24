@@ -911,4 +911,57 @@ func TestRewriteBFFShardingExcludesUnnamedExecutableAndPricesNonLibObjs(t *testi
   }
 }
 
+func TestRewriteBFFWrapsAutogenExecDirectAndBat(t *testing.T) {
+  tmpDir := t.TempDir()
+  batPath := filepath.Join(tmpDir, "cc-autogen.bat")
+  batContent := "@echo off\r\ncd /D D:\\b\r\n\"C:\\Program Files\\CMake\\bin\\cmake.exe\" -E cmake_autogen D:/b/AutogenInfo.json RelWithDebInfo\r\nif %errorlevel% neq 0 exit /b %errorlevel%\r\n"
+  if err := os.WriteFile(batPath, []byte(batContent), 0644); err != nil {
+    t.Fatal(err)
+  }
+
+  input := strings.Join([]string{
+    "  Exec( 'cc-autogen' )",
+    "  {",
+    "    .ExecExecutable = 'C:\\Windows\\system32\\cmd.exe'",
+    "    .ExecArguments = '/C " + filepath.ToSlash(batPath) + "'",
+    "    .ExecOutput = 'D:/b/_fbuild_dummy/cc-autogen.fbuild-cc-out'",
+    "  }",
+    "  Exec( 'direct-autogen' )",
+    "  {",
+    "    .ExecExecutable = 'C:/Program Files/CMake/bin/cmake.exe'",
+    "    .ExecArguments = '-E cmake_autogen D:/b/DirectInfo.json RelWithDebInfo'",
+    "    .ExecOutput = 'D:/b/timestamp'",
+    "  }",
+    "",
+  }, "\n")
+
+  wrapper := "D:/a/_temp/autogen-cache.exe"
+  res, err := rewriteBFFWithOptions(input, tmpDir, rewriteOptions{
+    autogenCacheExe: wrapper,
+  })
+  if err != nil {
+    t.Fatalf("rewriteBFFWithOptions failed: %v", err)
+  }
+  if res.wrappedAutogenExecs != 2 {
+    t.Fatalf("expected 2 wrapped autogen Execs, got %d", res.wrappedAutogenExecs)
+  }
+
+  updatedBat, err := os.ReadFile(batPath)
+  if err != nil {
+    t.Fatal(err)
+  }
+  wantLine := `"D:/a/_temp/autogen-cache.exe" "C:\Program Files\CMake\bin\cmake.exe" -E cmake_autogen D:/b/AutogenInfo.json RelWithDebInfo`
+  if !strings.Contains(string(updatedBat), wantLine) {
+    t.Fatalf("bat file not wrapped as expected:\n%s", string(updatedBat))
+  }
+
+  if !strings.Contains(res.bffContent, ".ExecExecutable = 'D:/a/_temp/autogen-cache.exe'") {
+    t.Fatalf("direct ExecExecutable not wrapped:\n%s", res.bffContent)
+  }
+  if !strings.Contains(res.bffContent, `.ExecArguments = '"C:/Program Files/CMake/bin/cmake.exe" -E cmake_autogen D:/b/DirectInfo.json RelWithDebInfo'`) {
+    t.Fatalf("direct ExecArguments not wrapped:\n%s", res.bffContent)
+  }
+}
+
+
 
