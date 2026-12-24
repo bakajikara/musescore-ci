@@ -357,10 +357,16 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          go build -o "${RUNNER_TEMP}/qmlcachegen-cache.exe" ./cmd/qmlcachegen-cache
-          go build -o "${RUNNER_TEMP}/fbuild-unity-order.exe" ./cmd/fbuild-unity-order
-          go build -o "${RUNNER_TEMP}/fbuild-progress.exe" ./cmd/fbuild-progress
+          go build -ldflags="-s -w" -o "${RUNNER_TEMP}/qmlcachegen-cache.exe" ./cmd/qmlcachegen-cache &
+          PID1=$!
+          go build -ldflags="-s -w" -o "${RUNNER_TEMP}/fbuild-unity-order.exe" ./cmd/fbuild-unity-order &
+          PID2=$!
+          go build -ldflags="-s -w" -o "${RUNNER_TEMP}/fbuild-progress.exe" ./cmd/fbuild-progress &
+          PID3=$!
           cp ./scripts/resolve_msvc_extra_files.py "${RUNNER_TEMP}/resolve_msvc_extra_files.py"
+          wait "$PID1"
+          wait "$PID2"
+          wait "$PID3"
           ls -lh "${RUNNER_TEMP}/qmlcachegen-cache.exe" "${RUNNER_TEMP}/fbuild-unity-order.exe" "${RUNNER_TEMP}/fbuild-progress.exe"
 
       - name: Install FASTBuild
@@ -520,6 +526,8 @@ jobs:
           POSTPROCESS_LAUNCHER: "python3 -X utf8"
         run: |
           set -euo pipefail
+          FBUILD_BEFORE=$(find "$(cygpath -u "$FBUILD_CACHE_DIR")" -type f 2>/dev/null | wc -l | tr -d ' ')
+          echo "FBUILD_COUNT_BEFORE=${FBUILD_BEFORE}" >> "$GITHUB_ENV"
           if [ -f "./tools/translations/run_lupdate.sh" ]; then
             bash ./tools/translations/run_lupdate.sh
           fi
@@ -582,7 +590,7 @@ jobs:
                       print(f"Worker ready: {host} ({ipv4}:{port})")
               if len(ready) >= expected:
                   break
-              time.sleep(3.0)
+              time.sleep(1.0)
 
           if not ready:
               print("::warning::No FASTBuild workers reachable; falling back to local build")
@@ -676,6 +684,13 @@ jobs:
         id: prepare-save
         if: always()
         shell: bash
+        env:
+          IS_WARMUP: ${{ needs.prepare.outputs.is_warmup }}
+          QT_VERSION: ${{ needs.prepare.outputs.qt_version }}
+          BRANCH_SLUG: ${{ needs.prepare.outputs.branch_slug }}
+          SHORT_SHA: ${{ needs.prepare.outputs.short_sha }}
+          RESTORED_FBUILD: ${{ steps.restore-fbuild.outputs.cache-matched-key }}
+          RESTORED_QMLCACHE: ${{ steps.restore-qmlcache.outputs.cache-matched-key }}
         run: |
           set -euo pipefail
           if [ -f "build.release/fbuild.bff" ]; then
@@ -691,39 +706,62 @@ jobs:
           FBUILD_SIZE=$(du -sh "$FBUILD_POSIX" 2>/dev/null | awk '{print $1}' || echo "0")
           FBUILD_COUNT=$(find "$FBUILD_POSIX" -type f 2>/dev/null | wc -l | tr -d ' ')
           QMLCACHE_FILES=$(find "$QMLCACHE_POSIX" -name "*.meta.json" -type f 2>/dev/null | wc -l | tr -d ' ')
-          echo "FASTBuild cache: ${FBUILD_COUNT} files (${FBUILD_SIZE})"
+          FBUILD_BEFORE="${FBUILD_COUNT_BEFORE:-0}"
+          FBUILD_DELTA=$((FBUILD_COUNT - FBUILD_BEFORE))
+          echo "FASTBuild cache: ${FBUILD_COUNT} files (${FBUILD_SIZE}, delta=${FBUILD_DELTA})"
+
+          EXACT_FBUILD_PREFIX="fbuild-win-qt${QT_VERSION}-std-${BRANCH_SLUG}-${SHORT_SHA}-"
+          SAVE_FBUILD="false"
+          if [ "$FBUILD_COUNT" -gt 0 ]; then
+            if [ "$IS_WARMUP" = "true" ] || [[ "$RESTORED_FBUILD" != "${EXACT_FBUILD_PREFIX}"* ]] || [ "$FBUILD_DELTA" -gt 5 ]; then
+              SAVE_FBUILD="true"
+            fi
+          fi
+
+          QML_MISSES=$(printf '%s' "$QML_STATS" | sed -nE 's/.*, ([0-9]+) misses.*/\1/p')
+          if [ -z "$QML_MISSES" ]; then
+            QML_MISSES="1"
+          fi
+          SAVE_QMLCACHE="false"
+          if [ "$QMLCACHE_FILES" -gt 0 ]; then
+            if [ -z "$RESTORED_QMLCACHE" ] || [ "$QML_MISSES" -gt 0 ]; then
+              SAVE_QMLCACHE="true"
+            fi
+          fi
+
+          echo "Cache save decisions: save_fbuild=${SAVE_FBUILD}, save_qmlcache=${SAVE_QMLCACHE}"
 
           {
             echo "### Build Summary"
             echo "- Target: \`${{ needs.prepare.outputs.repository }}@${{ needs.prepare.outputs.ref }}\` (\`${{ needs.prepare.outputs.short_sha }}\`)"
             echo "- Nodes: \`${{ needs.prepare.outputs.total_nodes }}\` (distributed: \`${{ needs.prepare.outputs.dist_enabled }}\`)"
             echo "- Qt: \`${{ needs.prepare.outputs.qt_version }}\` (cache hit: \`${{ steps.restore-qt.outputs.cache-hit || 'false' }}\`)"
-            echo "- FASTBuild cache: restored \`${{ steps.restore-fbuild.outputs.cache-matched-key || 'none' }}\`, saved \`${FBUILD_COUNT}\` files (\`${FBUILD_SIZE}\`)"
-            echo "- ${QML_STATS} (restored \`${{ steps.restore-qmlcache.outputs.cache-matched-key || 'none' }}\`)"
+            echo "- FASTBuild cache: restored \`${RESTORED_FBUILD:-none}\`, total \`${FBUILD_COUNT}\` files (\`${FBUILD_SIZE}\`, delta \`${FBUILD_DELTA}\`, save: \`${SAVE_FBUILD}\`)"
+            echo "- ${QML_STATS} (restored \`${RESTORED_QMLCACHE:-none}\`, save: \`${SAVE_QMLCACHE}\`)"
           } >> "$GITHUB_STEP_SUMMARY"
 
           {
             echo "TS=$(date -u +"%Y%m%d-%H%M%S")"
-            echo "has_fbuild_cache=$([ "$FBUILD_COUNT" -gt 0 ] && echo true || echo false)"
-            echo "has_qmlcache=$([ "$QMLCACHE_FILES" -gt 0 ] && echo true || echo false)"
+            echo "save_fbuild=${SAVE_FBUILD}"
+            echo "save_qmlcache=${SAVE_QMLCACHE}"
           } >> "$GITHUB_OUTPUT"
 
       - name: Save FASTBuild cache
-        if: always() && steps.prepare-save.outputs.has_fbuild_cache == 'true'
+        if: always() && steps.prepare-save.outputs.save_fbuild == 'true'
         uses: actions/cache/save@v6
         with:
           path: ${{ env.FBUILD_CACHE_DIR }}
           key: fbuild-win-qt${{ needs.prepare.outputs.qt_version }}-std-${{ needs.prepare.outputs.branch_slug }}-${{ needs.prepare.outputs.short_sha }}-${{ steps.prepare-save.outputs.TS }}
 
       - name: Save qmlcachegen cache
-        if: always() && steps.prepare-save.outputs.has_qmlcache == 'true'
+        if: always() && steps.prepare-save.outputs.save_qmlcache == 'true'
         uses: actions/cache/save@v6
         with:
           path: ${{ env.QMLCACHE_DIR }}
           key: qmlcache-win-qt${{ needs.prepare.outputs.qt_version }}-${{ needs.prepare.outputs.branch_slug }}-${{ needs.prepare.outputs.short_sha }}-${{ steps.prepare-save.outputs.TS }}
 
       - name: Clean up superseded caches
-        if: always()
+        if: always() && (steps.prepare-save.outputs.save_fbuild == 'true' || steps.prepare-save.outputs.save_qmlcache == 'true')
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
