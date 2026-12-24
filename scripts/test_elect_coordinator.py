@@ -147,6 +147,21 @@ class TestElectCoordinator(unittest.TestCase):
         self.assertEqual(w_out["role"], "worker")
         self.assertEqual(w_out["assigned_coord_job_name"], "node (02/20)")
 
+    def test_election_http_server_push_decision_wakes_participant(self) -> None:
+        state = elect_coordinator.ElectionState({"node": 5, "ip": "127.0.0.1", "score": 14.0, "cpu": "TestCPU"})
+        server = elect_coordinator.start_election_server(0, state)
+        try:
+            port = server.server_address[1]
+            self.assertFalse(state.decision_event.is_set())
+            payload = {"status": "decided", "leader_node": 5, "coordinator_count": 4}
+            ok = elect_coordinator.http_post_json("127.0.0.1", port, "/decision", payload, timeout=1.0)
+            self.assertTrue(ok)
+            self.assertTrue(state.decision_event.is_set())
+            self.assertEqual(state.get_decision().get("leader_node"), 5)
+        finally:
+            server.shutdown()
+            server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

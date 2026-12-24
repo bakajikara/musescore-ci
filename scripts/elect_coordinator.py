@@ -268,6 +268,23 @@ def http_get_json(ip: str, port: int, path: str, timeout: float = 2.0) -> dict[s
         return None
 
 
+def http_post_json(ip: str, port: int, path: str, payload: dict[str, Any], timeout: float = 2.0) -> bool:
+    """Push a JSON payload to a peer's election endpoint."""
+    url = f"http://{ip}:{port}{path}"
+    body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status == 200
+    except (OSError, urllib.error.URLError, ValueError):
+        return False
+
+
 class ElectionState:
     """Thread-safe container shared with the local HTTP server."""
 
@@ -276,10 +293,16 @@ class ElectionState:
         self.self_entry = self_entry
         self.decision: dict[str, Any] | None = None
         self.acked_nodes: set[int] = set()
+        self.decision_event = threading.Event()
 
     def set_decision(self, decision: dict[str, Any]) -> None:
         with self._lock:
             self.decision = decision
+            self.decision_event.set()
+
+    def mark_acked(self, node_idx: int) -> None:
+        with self._lock:
+            self.acked_nodes.add(node_idx)
 
     def get_decision(self, requester: int | None = None) -> dict[str, Any]:
         with self._lock:
@@ -325,6 +348,32 @@ def start_election_server(port: int, state: ElectionState) -> http.server.Thread
             self.end_headers()
             self.wfile.write(body)
 
+        def do_POST(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            if parsed.path != "/decision":
+                self.send_response(404)
+                self.end_headers()
+                return
+            length = int(self.headers.get("Content-Length") or "0")
+            raw = self.rfile.read(length) if length > 0 else b""
+            try:
+                payload = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                self.send_response(400)
+                self.end_headers()
+                return
+            if not isinstance(payload, dict) or payload.get("status") != "decided":
+                self.send_response(400)
+                self.end_headers()
+                return
+            state.set_decision(payload)
+            body = b'{"ok":true}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
         def log_message(self, format: str, *args: Any) -> None:
             # Silence per-request stderr noise.
             return
@@ -343,11 +392,11 @@ def run_referee_election(
     state: ElectionState,
     coordinator_count: int = 1,
     strategy: str = "fastest",
-    collect_window_sec: float = 4.0,
+    collect_window_sec: float = 6.0,
     max_wait_sec: float = 25.0,
-    ack_wait_sec: float = 3.0,
+    ack_wait_sec: float = 12.0,
 ) -> dict[str, Any]:
-    """Collect benchmark scores from peers, assign coordinators/workers, and serve the decision."""
+    """Collect benchmark scores from peers, assign coordinators/workers, and push the decision."""
     scores: dict[int, dict[str, Any]] = {int(self_entry["node"]): self_entry}
     start = time.time()
     first_peer_time: float | None = None
@@ -363,7 +412,7 @@ def run_referee_election(
             since_first = now - first_peer_time
             if since_first >= collect_window_sec:
                 break
-            if len(scores) >= quorum and since_first >= 2.5:
+            if len(scores) >= quorum and since_first >= 3.5:
                 break
 
         _, peers = get_tailscale_peers(prefix)
@@ -422,7 +471,24 @@ def run_referee_election(
         flush=True,
     )
 
-    # Give peers time to fetch the immutable decision before releasing the port for FBuildWorker.
+    # Push the immutable decision to all participants in parallel so they wake immediately.
+    push_targets = [
+        (int(item["node"]), str(item["ip"]))
+        for item in ordered
+        if int(item["node"]) != int(self_entry["node"]) and item.get("ip")
+    ]
+    if push_targets:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(20, len(push_targets))) as pool:
+            future_map = {
+                pool.submit(http_post_json, ip, port, "/decision", decision, 1.5): node_idx
+                for node_idx, ip in push_targets
+            }
+            for fut in concurrent.futures.as_completed(future_map):
+                node_idx = future_map[fut]
+                if fut.result():
+                    state.mark_acked(node_idx)
+
+    # Wait briefly for any remaining peers that need to pull /decision before releasing the port.
     expected_acks = max(0, len(ordered) - 1)
     ack_deadline = time.time() + ack_wait_sec
     while time.time() < ack_deadline:
@@ -503,24 +569,35 @@ def run_participant_election(
     total_nodes: int,
     prefix: str,
     port: int,
+    state: ElectionState | None = None,
     max_wait_sec: float = 90.0,
 ) -> dict[str, Any]:
-    """Wait for the immutable election decision from referee node 1 (or GitHub API if late)."""
+    """Wait for pushed or polled election decision from referee node 1 (or GitHub API if late)."""
     start = time.time()
     deadline = start + max_wait_sec
     last_api_check = 0.0
+    referee_ip = ""
     while time.time() < deadline:
-        _, peers = get_tailscale_peers(prefix)
-        if 1 in peers:
-            resp = http_get_json(peers[1], port, f"/decision?from={node_idx}", timeout=0.8)
+        if state is not None and state.decision_event.wait(timeout=0.15):
+            dec = state.get_decision()
+            if dec.get("status") == "decided":
+                return dec
+
+        if not referee_ip:
+            _, peers = get_tailscale_peers(prefix)
+            referee_ip = peers.get(1, "")
+
+        if referee_ip:
+            resp = http_get_json(referee_ip, port, f"/decision?from={node_idx}", timeout=0.8)
             if resp and resp.get("status") == "decided":
                 return resp
             if resp and resp.get("status") == "pending":
-                time.sleep(0.15)
+                if state is None:
+                    time.sleep(0.15)
                 continue
 
         now = time.time()
-        if (now - start) >= 8.0 and (now - last_api_check) >= 4.0:
+        if (now - start) >= 20.0 and (now - last_api_check) >= 5.0:
             last_api_check = now
             api_decision = detect_leader_via_github_api(total_nodes)
             if api_decision is not None:
@@ -531,7 +608,8 @@ def run_participant_election(
                 )
                 return api_decision
 
-        time.sleep(0.15)
+        if state is None:
+            time.sleep(0.15)
 
     raise RuntimeError(f"Timed out after {max_wait_sec:.0f}s waiting for election decision from referee node 1")
 
@@ -764,6 +842,7 @@ def main() -> int:
                 total_nodes=total_nodes,
                 prefix=prefix,
                 port=port,
+                state=state,
             )
     finally:
         server.shutdown()

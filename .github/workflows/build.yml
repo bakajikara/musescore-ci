@@ -856,18 +856,12 @@ jobs:
           CALL "%VS_INSTALL_DIR%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
 
           SET LLD_LINK_PATH=
-          IF EXIST "C:\Program Files\LLVM\bin\lld-link.exe" (
-            SET LLD_LINK_PATH=C:/Program Files/LLVM/bin/lld-link.exe
-          ) ELSE IF EXIST "%VS_INSTALL_DIR%\VC\Tools\Llvm\x64\bin\lld-link.exe" (
-            SET LLD_LINK_PATH=%VS_INSTALL_DIR:\=/%/VC/Tools/Llvm/x64/bin/lld-link.exe
-          )
+          IF EXIST "C:\Program Files\LLVM\bin\lld-link.exe" SET LLD_LINK_PATH=C:/Program Files/LLVM/bin/lld-link.exe
+          IF NOT DEFINED LLD_LINK_PATH IF EXIST "%VS_INSTALL_DIR%\VC\Tools\Llvm\x64\bin\lld-link.exe" SET LLD_LINK_PATH=%VS_INSTALL_DIR:\=/%/VC/Tools/Llvm/x64/bin/lld-link.exe
           SET LLD_LINK_ARG=
-          IF DEFINED LLD_LINK_PATH (
-            SET LLD_LINK_ARG="-DCMAKE_LINKER=%LLD_LINK_PATH%"
-            ECHO Linker: lld-link (%LLD_LINK_PATH%)
-          ) ELSE (
-            ECHO Linker: MSVC link.exe (lld-link.exe not found)
-          )
+          IF DEFINED LLD_LINK_PATH SET LLD_LINK_ARG="-DCMAKE_LINKER=%LLD_LINK_PATH%"
+          IF DEFINED LLD_LINK_PATH ECHO Linker: lld-link %LLD_LINK_PATH%
+          IF NOT DEFINED LLD_LINK_PATH ECHO Linker: MSVC link.exe
 
           cmake --version
           FBuild.exe -version
