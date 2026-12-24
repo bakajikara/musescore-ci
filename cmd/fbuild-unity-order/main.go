@@ -431,7 +431,7 @@ func rewriteBFFWithOptions(content string, bffDir string, opts rewriteOptions) (
       continue
     }
 
-    if opts.decoupleCompileLibs && (dllStartRe.MatchString(afterPass2[i]) || exeStartRe.MatchString(afterPass2[i])) {
+    if opts.decoupleCompileLibs && shardCount == 1 && (dllStartRe.MatchString(afterPass2[i]) || exeStartRe.MatchString(afterPass2[i])) {
       blockEnd, err := findBlockEnd(afterPass2, i+1)
       if err != nil {
         return rewriteResult{}, fmt.Errorf("Linker node at line %d: %w", i+1, err)
@@ -1406,13 +1406,13 @@ func buildCompileDepsGraph(lines []string) (compileDepsGraph, error) {
 }
 
 type shardPlan struct {
-  ownerShard    map[string]int
-  remoteLibs    map[string]bool
-  libOutput     map[string]string
-  ownLibs       []string
-  ownLibOutputs []string
-  exeObjLists   []string
-  allTargets    []string
+  ownerShard      map[string]int
+  remoteLibs      map[string]bool
+  libOutput       map[string]string
+  ownLibs         []string
+  ownLibOutputs   []string
+  nonLibObjLists  []string
+  allTargets      []string
 }
 
 type weightedLib struct {
@@ -1430,10 +1430,10 @@ func buildShardPlan(
   shardWeights []float64,
 ) (shardPlan, error) {
   objListFileCount := make(map[string]int)
+  var objListOrder []string
   libOutput := make(map[string]string)
   libInputs := make(map[string][]string)
   var libOrder []string
-  var exeAndDLLLibs []string
   var allTargets []string
 
   for i := 0; i < len(lines); {
@@ -1446,6 +1446,9 @@ func buildShardPlan(
       files, err := parseArrayPropFromBlock(lines[i:blockEnd+1], "CompilerInputFiles")
       if err != nil {
         return shardPlan{}, fmt.Errorf("ObjectList(%s): %w", name, err)
+      }
+      if _, exists := objListFileCount[name]; !exists {
+        objListOrder = append(objListOrder, name)
       }
       objListFileCount[name] = len(files)
       i = blockEnd + 1
@@ -1473,20 +1476,6 @@ func buildShardPlan(
       continue
     }
 
-    if dllStartRe.MatchString(lines[i]) || exeStartRe.MatchString(lines[i]) {
-      blockEnd, err := findBlockEnd(lines, i+1)
-      if err != nil {
-        return shardPlan{}, fmt.Errorf("Linker node at line %d: %w", i+1, err)
-      }
-      libs, err := parseArrayPropFromBlock(lines[i:blockEnd+1], "Libraries")
-      if err != nil {
-        return shardPlan{}, err
-      }
-      exeAndDLLLibs = append(exeAndDLLLibs, libs...)
-      i = blockEnd + 1
-      continue
-    }
-
     if am := aliasStartRe.FindStringSubmatch(lines[i]); am != nil && am[2] == "all" {
       blockEnd, err := findBlockEnd(lines, i+1)
       if err != nil {
@@ -1504,16 +1493,24 @@ func buildShardPlan(
     i++
   }
 
-  // Identify ObjectList targets compiled directly into executables or DLLs so Primary
-  // builds them in Phase 1 while waiting for remote shards.
-  var exeObjLists []string
-  seenExeObj := make(map[string]bool)
-  exeObjCount := 0
-  for _, item := range exeAndDLLLibs {
-    if cnt, isObjList := objListFileCount[item]; isObjList && !seenExeObj[item] {
-      seenExeObj[item] = true
-      exeObjLists = append(exeObjLists, item)
-      exeObjCount += cnt
+  // Mark every ObjectList owned by a static Library so remaining ObjectLists
+  // (executable sources, Qt QML *_init / *_resources_* OBJECT libraries) are
+  // accurately priced into Primary's fixed Phase 1 load.
+  ownedByStaticLib := make(map[string]bool)
+  for _, libName := range libOrder {
+    for _, inp := range libInputs[libName] {
+      if _, isObjList := objListFileCount[inp]; isObjList {
+        ownedByStaticLib[inp] = true
+      }
+    }
+  }
+
+  var nonLibObjLists []string
+  nonLibObjCount := 0
+  for _, objName := range objListOrder {
+    if !ownedByStaticLib[objName] {
+      nonLibObjLists = append(nonLibObjLists, objName)
+      nonLibObjCount += objListFileCount[objName]
     }
   }
 
@@ -1527,9 +1524,13 @@ func buildShardPlan(
   }
 
   loads := make([]float64, shardCount)
-  if exeObjCount > 0 {
-    // Reserve headroom on Primary for executable objects and standalone lrelease targets.
-    loads[0] = float64(2*exeObjCount + 30)
+  if nonLibObjCount > 0 {
+    // Account for Primary's non-Library objects plus lrelease/codegen overhead.
+    extraExecs := 0
+    if nonLibObjCount > 20 {
+      extraExecs = nonLibObjCount + 60
+    }
+    loads[0] = float64(2*nonLibObjCount + extraExecs)
   }
 
   ownerShard := make(map[string]int, len(libOrder))
@@ -1590,47 +1591,61 @@ func buildShardPlan(
   }
 
   return shardPlan{
-    ownerShard:    ownerShard,
-    remoteLibs:    remoteLibs,
-    libOutput:     libOutput,
-    ownLibs:       ownLibs,
-    ownLibOutputs: ownLibOutputs,
-    exeObjLists:   exeObjLists,
-    allTargets:    allTargets,
+    ownerShard:     ownerShard,
+    remoteLibs:     remoteLibs,
+    libOutput:      libOutput,
+    ownLibs:        ownLibs,
+    ownLibOutputs:  ownLibOutputs,
+    nonLibObjLists: nonLibObjLists,
+    allTargets:     allTargets,
   }, nil
 }
 
 // computeShardAliasTargets builds the exact target list for Alias('shard_S').
 // On Secondary shards it builds only that shard's static libraries.
-// On Primary it builds Shard 1 libraries plus executable ObjectLists and any targets
-// in Alias('all') that do not transitively depend on a remote-shard library.
+// On Primary it builds Shard 1 libraries plus non-Library ObjectLists and any
+// targets in Alias('all') that do not transitively depend on a remote-shard library.
 func computeShardAliasTargets(outputLines []string, plan shardPlan, shardIndex int) ([]string, error) {
   if shardIndex > 1 {
     return append([]string(nil), plan.ownLibs...), nil
   }
 
   depsByNode := make(map[string][]string)
+  remoteLibOutputs := make(map[string]bool, len(plan.remoteLibs))
+  for libName := range plan.remoteLibs {
+    if outPath := plan.libOutput[libName]; outPath != "" {
+      remoteLibOutputs[normObjKey(outPath)] = true
+    }
+  }
+
   for i := 0; i < len(outputLines); {
-    var nodeName string
+    var nodeNames []string
     var props []string
+    isLinker := false
 
     if am := aliasStartRe.FindStringSubmatch(outputLines[i]); am != nil {
-      nodeName = am[2]
+      nodeNames = []string{am[2]}
       props = []string{"Targets"}
     } else if om := objListStartRe.FindStringSubmatch(outputLines[i]); om != nil {
-      nodeName = om[2]
+      nodeNames = []string{om[2]}
       props = []string{"PreBuildDependencies"}
     } else if lm := libraryStartRe.FindStringSubmatch(outputLines[i]); lm != nil {
-      nodeName = lm[2]
+      nodeNames = []string{lm[2]}
       props = []string{"PreBuildDependencies", "LibrarianAdditionalInputs"}
-    } else if dm := dllStartRe.FindStringSubmatch(outputLines[i]); dm != nil && dm[2] != "" {
-      nodeName = dm[2]
-      props = []string{"PreBuildDependencies", "Libraries"}
-    } else if xm := exeStartRe.FindStringSubmatch(outputLines[i]); xm != nil && xm[2] != "" {
-      nodeName = xm[2]
-      props = []string{"PreBuildDependencies", "Libraries"}
+    } else if dm := dllStartRe.FindStringSubmatch(outputLines[i]); dm != nil {
+      isLinker = true
+      if dm[2] != "" {
+        nodeNames = append(nodeNames, dm[2])
+      }
+      props = []string{"PreBuildDependencies", "Libraries", "Libraries2"}
+    } else if xm := exeStartRe.FindStringSubmatch(outputLines[i]); xm != nil {
+      isLinker = true
+      if xm[2] != "" {
+        nodeNames = append(nodeNames, xm[2])
+      }
+      props = []string{"PreBuildDependencies", "Libraries", "Libraries2"}
     } else if em := execStartRe.FindStringSubmatch(outputLines[i]); em != nil && em[2] != "" {
-      nodeName = em[2]
+      nodeNames = []string{em[2]}
       props = []string{"PreBuildDependencies", "ExecInput"}
     } else {
       i++
@@ -1639,15 +1654,27 @@ func computeShardAliasTargets(outputLines []string, plan shardPlan, shardIndex i
 
     blockEnd, err := findBlockEnd(outputLines, i+1)
     if err != nil {
-      return nil, fmt.Errorf("node(%s) at line %d: %w", nodeName, i+1, err)
+      return nil, fmt.Errorf("node at line %d: %w", i+1, err)
     }
     block := outputLines[i : blockEnd+1]
+
+    if isLinker {
+      // CMake FASTBuild emits unnamed Executable()/DLL() blocks keyed by .LinkerOutput.
+      if outPath := parseStringPropFromBlock(block, "LinkerOutput"); outPath != "" {
+        nodeNames = append(nodeNames, outPath, normObjKey(outPath))
+      }
+    }
+
+    var deps []string
     for _, prop := range props {
       items, err := parseArrayPropFromBlock(block, prop)
       if err != nil {
         return nil, err
       }
-      depsByNode[nodeName] = append(depsByNode[nodeName], items...)
+      deps = append(deps, items...)
+    }
+    for _, name := range nodeNames {
+      depsByNode[name] = append(depsByNode[name], deps...)
     }
     i = blockEnd + 1
   }
@@ -1656,7 +1683,7 @@ func computeShardAliasTargets(outputLines []string, plan shardPlan, shardIndex i
   visiting := make(map[string]bool)
   var reachesRemote func(name string) bool
   reachesRemote = func(name string) bool {
-    if plan.remoteLibs[name] {
+    if plan.remoteLibs[name] || remoteLibOutputs[normObjKey(name)] {
       return true
     }
     if val, ok := memo[name]; ok {
@@ -1667,7 +1694,11 @@ func computeShardAliasTargets(outputLines []string, plan shardPlan, shardIndex i
     }
     visiting[name] = true
     found := false
-    for _, dep := range depsByNode[name] {
+    deps := depsByNode[name]
+    if len(deps) == 0 {
+      deps = depsByNode[normObjKey(name)]
+    }
+    for _, dep := range deps {
       if reachesRemote(dep) {
         found = true
         break
@@ -1690,7 +1721,7 @@ func computeShardAliasTargets(outputLines []string, plan shardPlan, shardIndex i
   for _, libName := range plan.ownLibs {
     addTarget(libName)
   }
-  for _, objList := range plan.exeObjLists {
+  for _, objList := range plan.nonLibObjLists {
     addTarget(objList)
   }
   for _, t := range plan.allTargets {

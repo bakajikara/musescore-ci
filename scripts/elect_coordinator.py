@@ -648,9 +648,25 @@ def resolve_node_outputs(
         shard_index = int(my_coord["shard_index"])
         is_primary = "true" if shard_index == 1 else "false"
         assigned_coord_job_name = format_node_job_name(node_idx, total_nodes)
+
+        # Put this shard's affinity workers first, followed by other shards' workers
+        # so FASTBuild automatically steals idle workers from finished shards.
+        own_workers = [int(w) for w in (my_coord.get("worker_nodes") or [])]
+        seen_workers = set(own_workers)
+        overflow_workers: list[int] = []
+        for other in coordinators:
+            if int(other["shard_index"]) == shard_index:
+                continue
+            for w in other.get("worker_nodes") or []:
+                w_int = int(w)
+                if w_int not in seen_workers:
+                    seen_workers.add(w_int)
+                    overflow_workers.append(w_int)
+
+        ordered_workers = own_workers + overflow_workers
         assigned_worker_hosts = ",".join(
-            format_node_hostname(prefix, int(w_node), total_nodes)
-            for w_node in (my_coord.get("worker_nodes") or [])
+            format_node_hostname(prefix, w_node, total_nodes)
+            for w_node in ordered_workers
         )
     else:
         role = "worker"

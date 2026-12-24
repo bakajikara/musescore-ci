@@ -76,7 +76,7 @@ def extract_tar_stream(
     default_dest: str | None = None,
     skip_existing: bool = False,
 ) -> tuple[int, int]:
-    """Stream-extract regular files from an uncompressed tar payload."""
+    """Stream-extract regular files from a tar or gzip-compressed tar payload."""
     if content_length <= 0:
         return 0, 0
 
@@ -84,7 +84,7 @@ def extract_tar_stream(
     files_extracted = 0
     bytes_extracted = 0
 
-    with tarfile.open(fileobj=limited, mode="r|") as tf:
+    with tarfile.open(fileobj=limited, mode="r|*") as tf:
         for member in tf:
             if not member.isfile():
                 continue
@@ -370,21 +370,24 @@ def send_libs(
     libraries = manifest.get("libraries") or []
 
     t0 = time.monotonic()
-    with tempfile.NamedTemporaryFile(prefix=f"shard{shard_idx}-libs-", suffix=".tar", delete=False) as tmp:
+    with tempfile.NamedTemporaryFile(prefix=f"shard{shard_idx}-libs-", suffix=".tar.gz", delete=False) as tmp:
         tar_path = tmp.name
 
     try:
         added = 0
-        with tarfile.open(tar_path, mode="w") as tf:
+        raw_bytes = 0
+        with tarfile.open(tar_path, mode="w:gz", compresslevel=1) as tf:
             for lib_path in libraries:
                 rel_posix = normalize_rel_path(str(lib_path), build_dir)
                 full_path = os.path.join(build_dir, *rel_posix.split("/"))
                 if not os.path.isfile(full_path):
                     raise FileNotFoundError(f"expected shard {shard_idx} library missing: {full_path}")
+                raw_bytes += os.path.getsize(full_path)
                 tf.add(full_path, arcname=rel_posix, recursive=False)
                 added += 1
 
         tar_mb = os.path.getsize(tar_path) / (1024 * 1024)
+        raw_mb = raw_bytes / (1024 * 1024)
         t_pack = time.monotonic() - t0
         resp = post_tar_file(
             primary_ip=primary_ip,
@@ -396,7 +399,7 @@ def send_libs(
         t_total = time.monotonic() - t0
         print(
             f"Uploaded shard {shard_idx} libs to {primary_ip}:{port}: "
-            f"{added} files ({tar_mb:.1f} MiB, pack {t_pack:.2f}s, total {t_total:.2f}s)",
+            f"{added} files ({raw_mb:.1f} MiB -> {tar_mb:.1f} MiB gz, pack {t_pack:.2f}s, total {t_total:.2f}s)",
             flush=True,
         )
         return resp

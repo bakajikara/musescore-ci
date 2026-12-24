@@ -829,3 +829,86 @@ func TestRewriteBFFShardingPartitionsAndStubsPrimary(t *testing.T) {
   }
 }
 
+func TestRewriteBFFShardingExcludesUnnamedExecutableAndPricesNonLibObjs(t *testing.T) {
+  tmpDir := t.TempDir()
+
+  // Unnamed Executable() referenced via Alias('MuseScoreStudio') -> LinkerOutput,
+  // plus a non-Library OBJECT ObjectList ('qml_init_objs') that Primary must build in Phase 1.
+  input := strings.Join([]string{
+    "  ObjectList( 'libA_objs' )",
+    "  {",
+    "    .CompilerOutputPath = 'D:/b/a'",
+    "    .CompilerInputFiles = { 'D:/s/a1.cpp', 'D:/s/a2.cpp' }",
+    "  }",
+    "  Library( 'libA' )",
+    "  {",
+    "    .LibrarianAdditionalInputs = { 'libA_objs' }",
+    "    .LibrarianOutput = 'D:/b/a/libA.lib'",
+    "  }",
+    "  ObjectList( 'libB_objs' )",
+    "  {",
+    "    .CompilerOutputPath = 'D:/b/b'",
+    "    .CompilerInputFiles = { 'D:/s/b1.cpp', 'D:/s/b2.cpp' }",
+    "  }",
+    "  Library( 'libB' )",
+    "  {",
+    "    .LibrarianAdditionalInputs = { 'libB_objs' }",
+    "    .LibrarianOutput = 'D:/b/b/libB.lib'",
+    "  }",
+    "  ObjectList( 'qml_init_objs' )",
+    "  {",
+    "    .CompilerOutputPath = 'D:/b/init'",
+    "    .CompilerInputFiles = { 'D:/s/init1.cpp', 'D:/s/init2.cpp', 'D:/s/init3.cpp', 'D:/s/init4.cpp' }",
+    "  }",
+    "  Alias( 'MuseScoreStudio-deps' )",
+    "  {",
+    "    .Targets = { 'libA', 'libB' }",
+    "  }",
+    "  Executable()",
+    "  {",
+    "    .PreBuildDependencies = { 'MuseScoreStudio-deps' }",
+    "    .LinkerOutput = 'D:/b/MuseScore4.exe'",
+    "    .Libraries = { 'qml_init_objs' }",
+    "    .Libraries2 = { 'D:/b/a/libA.lib', 'D:/b/b/libB.lib' }",
+    "  }",
+    "  Alias( 'MuseScoreStudio' )",
+    "  {",
+    "    .Targets = { 'D:/b/MuseScore4.exe' }",
+    "  }",
+    "  Alias( 'all' )",
+    "  {",
+    "    .Targets = { 'libA', 'libB', 'MuseScoreStudio' }",
+    "  }",
+    "",
+  }, "\n")
+
+  res, err := rewriteBFFWithOptions(input, tmpDir, rewriteOptions{
+    decoupleCompileLibs: true,
+    shardCount:          2,
+    shardIndex:          1,
+    shardWeights:        []float64{10.0, 10.0},
+  })
+  if err != nil {
+    t.Fatalf("primary shard failed: %v", err)
+  }
+
+  // Because Primary already carries 4 non-Library objects (weight 8), both small libs (weight 5 each)
+  // should go to Shard 2 (total 10 vs Primary 8) or at most 1 to Primary; either way remote libs exist.
+  if res.stubbedRemoteLibs == 0 {
+    t.Fatalf("expected at least 1 remote lib offloaded to shard 2 given Primary non-lib load")
+  }
+
+  shard1Idx := strings.Index(res.bffContent, "Alias( 'shard_1' )")
+  if shard1Idx < 0 {
+    t.Fatalf("missing Alias('shard_1'):\n%s", res.bffContent)
+  }
+  shard1Block := res.bffContent[shard1Idx:]
+  if !strings.Contains(shard1Block, "'qml_init_objs'") {
+    t.Fatalf("shard_1 must include non-Library qml_init_objs:\n%s", shard1Block)
+  }
+  if strings.Contains(shard1Block, "'MuseScoreStudio'") {
+    t.Fatalf("shard_1 must exclude unnamed Executable alias MuseScoreStudio:\n%s", shard1Block)
+  }
+}
+
+

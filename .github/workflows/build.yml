@@ -361,7 +361,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          BUILD_JOB_NAME: ${{ steps.elect.outputs.assigned_coord_job_name }}
+          BUILD_JOB_NAME: ${{ steps.elect.outputs.primary_job_name }}
           BUILD_STEP_NAME: Configure and build with FASTBuild
         run: |
           set -euo pipefail
