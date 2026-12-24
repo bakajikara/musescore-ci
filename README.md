@@ -1,4 +1,4 @@
-# musescore-ci
+# musescore-fast-build
 
 Windows x64 Portable (`devel`) build workflow for MuseScore, separated from the fork repository so `main` and PR branches stay untouched.
 

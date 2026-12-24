@@ -1,3 +1,3 @@
-module github.com/bakajikara/musescore-ci
+module github.com/bakajikara/musescore-fast-build
 
 go 1.22
