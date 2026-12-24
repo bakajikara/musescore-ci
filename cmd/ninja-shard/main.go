@@ -170,7 +170,7 @@ func extractShardableObjects(buildNinja []byte) ([]weightedObject, int) {
     }
 
     edgeDependsOnQmlCache := edgeHasQmlCacheDep(edge)
-    weight := estimateCompileWeight(edge.inputs)
+    weight := estimateCompileWeight(edge.rule, edge.inputs)
     for _, out := range edge.outputs {
       if edgeDependsOnQmlCache || isExcludedQmlOrRccTarget(out) {
         excludedQml++
@@ -189,7 +189,8 @@ func extractShardableObjects(buildNinja []byte) ([]weightedObject, int) {
   return targets, excludedQml
 }
 
-func estimateCompileWeight(inputs []string) int64 {
+func estimateCompileWeight(rule string, inputs []string) int64 {
+  isC := strings.HasPrefix(rule, "C_COMPILER__")
   var total int64
   for _, tok := range inputs {
     path := unescapeNinjaToken(tok)
@@ -201,9 +202,18 @@ func estimateCompileWeight(inputs []string) int64 {
         continue
       }
     }
-    if info, err := os.Stat(path); err == nil && !info.IsDir() {
-      total += info.Size()
+    var sz int64 = 1024
+    if info, err := os.Stat(path); err == nil && !info.IsDir() && info.Size() > 0 {
+      sz = info.Size()
     }
+    // Plain C, thirdparty, and Qt resource .cpp files compile much faster per byte than C++ TUs.
+    if isC || strings.Contains(lower, "thirdparty/") || strings.Contains(lower, "qrc_") {
+      sz = sz / 10
+      if sz < 256 {
+        sz = 256
+      }
+    }
+    total += sz
   }
   if total <= 0 {
     return 1024
@@ -217,6 +227,7 @@ func estimateUnityFileWeight(unityPath string) int64 {
     return 0
   }
   var total int64
+  var fileCount int64
   for _, line := range strings.Split(string(data), "\n") {
     trimmed := strings.TrimSpace(line)
     if !strings.HasPrefix(trimmed, "#include") {
@@ -231,9 +242,19 @@ func estimateUnityFileWeight(unityPath string) int64 {
       continue
     }
     incPath := trimmed[start+1 : start+1+end]
+    fileCount++
     if info, err := os.Stat(incPath); err == nil && !info.IsDir() {
       total += info.Size()
     }
+  }
+  if fileCount == 0 {
+    return 0
+  }
+  // Each included C++ file adds fixed template/header parse overhead on top of raw bytes.
+  total += fileCount * 32 * 1024
+  lower := strings.ToLower(strings.ReplaceAll(unityPath, "\\", "/"))
+  if strings.Contains(lower, "/engraving/") || strings.Contains(lower, "/notationscene/") {
+    total = total * 3 / 2
   }
   return total
 }

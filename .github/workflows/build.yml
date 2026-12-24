@@ -549,10 +549,12 @@ jobs:
           ccache --cleanup
           rm -f build.release/shard.ninja
 
-          # Replace the shard shim with the real ninja binary so CMakeCache.txt's CMAKE_MAKE_PROGRAM
-          # invokes real ninja directly during the final link and install pass.
+          # Point CMakeCache.txt back to the original ninja.exe location (avoiding copying
+          # Chocolatey shims, which resolve their target binary relative to their install path).
           REAL_NINJA_POSIX="$(tr -d '\r\n' < "${TEMP_POSIX}/ninja-real.path")"
-          cp "$REAL_NINJA_POSIX" "${TEMP_POSIX}/ninja-shim/ninja.exe"
+          REAL_NINJA_CMAKE="$(cygpath -m "$REAL_NINJA_POSIX")"
+          sed -i "s|^CMAKE_MAKE_PROGRAM:FILEPATH=.*|CMAKE_MAKE_PROGRAM:FILEPATH=${REAL_NINJA_CMAKE}|" build.release/CMakeCache.txt
+          grep "^CMAKE_MAKE_PROGRAM:" build.release/CMakeCache.txt
 
       - name: Build Portable
         if: matrix.shard == 1
@@ -612,8 +614,8 @@ jobs:
           CCACHE_POSIX="$(cygpath -u "${GITHUB_WORKSPACE}/.ccache")"
           QMLCACHE_POSIX="$(cygpath -u "${QMLCACHE_DIR}")"
 
-          CCACHE_FILES=$(find "$CCACHE_POSIX" -mindepth 3 -type f 2>/dev/null | head -n 1 | wc -l | tr -d ' ')
-          QMLCACHE_FILES=$(find "$QMLCACHE_POSIX" -name "*.meta.json" -type f 2>/dev/null | head -n 1 | wc -l | tr -d ' ')
+          CCACHE_FILES=$(find "$CCACHE_POSIX" -mindepth 3 -type f -print -quit 2>/dev/null | wc -l | tr -d ' ')
+          QMLCACHE_FILES=$(find "$QMLCACHE_POSIX" -name "*.meta.json" -type f -print -quit 2>/dev/null | wc -l | tr -d ' ')
 
           {
             echo "TS=$(date -u +"%Y%m%d-%H%M%S")"
