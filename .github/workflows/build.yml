@@ -16,14 +16,14 @@ on:
         type: string
         default: ""
         required: false
-      shards:
-        description: "Parallel Windows workers for C++ compilation"
+      nodes:
+        description: "Total Windows runners (1 coordinator + N-1 workers; falls back to 1 without Tailscale secrets)"
         type: choice
         default: "6"
         options:
+          - "6"
           - "1"
           - "4"
-          - "6"
           - "8"
         required: false
       base_ref:
@@ -37,7 +37,7 @@ on:
         default: ""
         required: false
       clean_cache:
-        description: "Skip restoring ccache and qmlcachegen cache"
+        description: "Skip restoring FASTBuild and qmlcachegen caches"
         type: boolean
         default: false
         required: false
@@ -53,6 +53,11 @@ concurrency:
 env:
   QT_BASE_DIR: D:\a\Qt
   QMLCACHE_DIR: D:\a\.qmlcachegen-cache
+  FBUILD_CACHE_DIR: D:\a\.fbuild-cache
+  FASTBUILD_TEMP_PATH: D:\a\.fbtmp
+  FASTBUILD_VERSION: "1.21"
+  FASTBUILD_PORT: "31264"
+  SOURCE_DATE_EPOCH: "1700000000"
 
 jobs:
   prepare:
@@ -67,11 +72,13 @@ jobs:
       branch_slug: ${{ steps.resolve.outputs.branch_slug }}
       base_ref: ${{ steps.resolve.outputs.base_ref }}
       build_number: ${{ steps.resolve.outputs.build_number }}
-      shards: ${{ steps.resolve.outputs.shards }}
-      shard_indices: ${{ steps.resolve.outputs.shard_indices }}
       qt_version: ${{ steps.resolve.outputs.qt_version }}
       qt_modules: ${{ steps.resolve.outputs.qt_modules }}
       qt_modules_hash: ${{ steps.resolve.outputs.qt_modules_hash }}
+      dist_enabled: ${{ steps.resolve.outputs.dist_enabled }}
+      total_nodes: ${{ steps.resolve.outputs.total_nodes }}
+      worker_count: ${{ steps.resolve.outputs.worker_count }}
+      worker_matrix: ${{ steps.resolve.outputs.worker_matrix }}
     steps:
       - name: Resolve target ref, Qt version, and warmup necessity
         id: resolve
@@ -80,9 +87,10 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           INPUT_REPO: ${{ inputs.repository }}
           INPUT_REF: ${{ inputs.ref }}
-          INPUT_SHARDS: ${{ inputs.shards }}
+          INPUT_NODES: ${{ inputs.nodes }}
           INPUT_BASE_REF: ${{ inputs.base_ref }}
           INPUT_QT_VERSION: ${{ inputs.qt_version }}
+          HAS_TAILSCALE: ${{ secrets.TS_OAUTH_CLIENT_ID != '' && secrets.TS_OAUTH_SECRET != '' }}
         run: |
           set -euo pipefail
 
@@ -90,7 +98,7 @@ jobs:
             IS_WARMUP="true"
             TARGET_REPO="musescore/MuseScore"
             TARGET_REF="main"
-            SHARDS="1"
+            REQUESTED_NODES="1"
           else
             IS_WARMUP="false"
             if [ -n "$INPUT_REPO" ]; then
@@ -99,14 +107,11 @@ jobs:
               TARGET_REPO="${GITHUB_REPOSITORY_OWNER}/MuseScore"
             fi
             TARGET_REF="$INPUT_REF"
-            SHARDS="${INPUT_SHARDS:-6}"
+            REQUESTED_NODES="${INPUT_NODES:-6}"
           fi
 
-          # Share one build number across all shards so generated app_config.h matches.
           RAW_BUILD_NUM="$(date -u +%y%m%d%H%M)"
           BUILD_NUMBER="${RAW_BUILD_NUM:0:9}"
-
-          SHARD_INDICES=$(jq -cn --argjson n "$SHARDS" '[range(1; $n + 1)]')
 
           COMMIT_SHA=$(gh api "repos/${TARGET_REPO}/commits/${TARGET_REF}" --jq '.sha')
           SHORT_SHA="${COMMIT_SHA:0:12}"
@@ -163,7 +168,7 @@ jobs:
 
           SHOULD_BUILD="true"
           if [ "$IS_WARMUP" = "true" ]; then
-            PREFIX="ccache-win-qt${QT_VERSION}-main-"
+            PREFIX="fbuild-win-qt${QT_VERSION}-std-main-"
             LATEST_CACHE=$(gh api "repos/${GITHUB_REPOSITORY}/actions/caches?per_page=100" --paginate \
               | jq -s --arg prefix "$PREFIX" '
                   map(.actions_caches) | add // []
@@ -190,6 +195,18 @@ jobs:
             fi
           fi
 
+          if [ "$HAS_TAILSCALE" = "true" ] && [ "$REQUESTED_NODES" -gt 1 ]; then
+            DIST_ENABLED="true"
+            TOTAL_NODES="$REQUESTED_NODES"
+            WORKER_COUNT=$((REQUESTED_NODES - 1))
+            WORKER_MATRIX=$(jq -cn --argjson n "$WORKER_COUNT" '[range(1; $n + 1)]')
+          else
+            DIST_ENABLED="false"
+            TOTAL_NODES="1"
+            WORKER_COUNT="0"
+            WORKER_MATRIX="[1]"
+          fi
+
           {
             echo "should_build=${SHOULD_BUILD}"
             echo "is_warmup=${IS_WARMUP}"
@@ -200,44 +217,170 @@ jobs:
             echo "branch_slug=${BRANCH_SLUG}"
             echo "base_ref=${BASE_REF}"
             echo "build_number=${BUILD_NUMBER}"
-            echo "shards=${SHARDS}"
-            echo "shard_indices=${SHARD_INDICES}"
             echo "qt_version=${QT_VERSION}"
             echo "qt_modules=${QT_MODULES}"
             echo "qt_modules_hash=${QT_MODULES_HASH}"
+            echo "dist_enabled=${DIST_ENABLED}"
+            echo "total_nodes=${TOTAL_NODES}"
+            echo "worker_count=${WORKER_COUNT}"
+            echo "worker_matrix=${WORKER_MATRIX}"
           } >> "$GITHUB_OUTPUT"
 
-          echo "Target: ${TARGET_REPO}@${TARGET_REF} (${SHORT_SHA}), Qt ${QT_VERSION}, shards=${SHARDS}, base_ref=${BASE_REF}, should_build=${SHOULD_BUILD}"
+          echo "Target: ${TARGET_REPO}@${TARGET_REF} (${SHORT_SHA}), Qt ${QT_VERSION}, base_ref=${BASE_REF}, should_build=${SHOULD_BUILD}"
+          echo "Distribution: enabled=${DIST_ENABLED}, total_nodes=${TOTAL_NODES}, workers=${WORKER_COUNT}, tailscale_secrets=${HAS_TAILSCALE}"
+
+  worker:
+    name: worker (${{ matrix.worker }}/${{ needs.prepare.outputs.worker_count }})
+    needs: prepare
+    if: needs.prepare.outputs.should_build == 'true' && needs.prepare.outputs.dist_enabled == 'true'
+    runs-on: windows-2025
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        worker: ${{ fromJSON(needs.prepare.outputs.worker_matrix) }}
+    steps:
+      - name: Connect to Tailscale
+        uses: tailscale/github-action@v4
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:ci
+          hostname: fbw-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.worker }}
+
+      - name: Run FBuildWorker until build completes
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_JOB_NAME: build (${{ needs.prepare.outputs.total_nodes }}-node)
+          BUILD_STEP_NAME: Configure and build with FASTBuild
+        run: |
+          set -euo pipefail
+
+          TEMP_POSIX="$(cygpath -u "${RUNNER_TEMP}")"
+          FBUILD_DIR="${TEMP_POSIX}/fastbuild"
+          LOG_FILE="${TEMP_POSIX}/fbuildworker.log"
+          mkdir -p "$FBUILD_DIR"
+          mkdir -p "$(cygpath -u "$FASTBUILD_TEMP_PATH")"
+
+          curl -fsSL -o "${TEMP_POSIX}/fastbuild.zip" \
+            "https://www.fastbuild.org/downloads/v${FASTBUILD_VERSION}/FASTBuild-Windows-x64-v${FASTBUILD_VERSION}.zip"
+          7z x -y "${TEMP_POSIX}/fastbuild.zip" "-o$(cygpath -w "$FBUILD_DIR")" >/dev/null
+
+          FBUILD_WORKER_EXE=$(find "$FBUILD_DIR" -iname "FBuildWorker.exe" -print -quit)
+          if [ -z "$FBUILD_WORKER_EXE" ]; then
+            echo "::error::FBuildWorker.exe not found in extracted archive"
+            exit 1
+          fi
+
+          netsh advfirewall firewall add rule \
+            name="FASTBuild Worker" \
+            dir=in \
+            action=allow \
+            protocol=TCP \
+            localport="${FASTBUILD_PORT}" \
+            profile=any >/dev/null
+
+          TS_EXE="$(command -v tailscale || echo "/c/Program Files/Tailscale/tailscale.exe")"
+          if [ -x "$TS_EXE" ]; then
+            echo "Tailscale IP: $("$TS_EXE" ip -4 2>/dev/null | tr -d '\r' || echo unknown)"
+          fi
+
+          cleanup() {
+            echo "Stopping FBuildWorker..."
+            taskkill //F //IM FBuildWorker.exe >/dev/null 2>&1 || true
+            if [ -f "$LOG_FILE" ] && [ -s "$LOG_FILE" ]; then
+              echo "=== FBuildWorker log ==="
+              cat "$LOG_FILE" || true
+            fi
+          }
+          trap cleanup EXIT
+
+          "$FBUILD_WORKER_EXE" -console -cpus=100% -mode=dedicated -nosubprocess > "$LOG_FILE" 2>&1 &
+          WORKER_PID=$!
+
+          python3 - "${FASTBUILD_PORT}" <<'PY'
+          import socket
+          import sys
+          import time
+
+          port = int(sys.argv[1])
+          deadline = time.time() + 15.0
+          while time.time() < deadline:
+              try:
+                  with socket.create_connection(("127.0.0.1", port), timeout=1.0):
+                      print(f"FBuildWorker listening on TCP {port}")
+                      sys.exit(0)
+              except OSError:
+                  time.sleep(0.5)
+          print(f"::error::FBuildWorker did not listen on TCP {port} within 15s")
+          sys.exit(1)
+          PY
+
+          echo "Waiting for coordinator job '${BUILD_JOB_NAME}' to finish compiling..."
+          while true; do
+            if ! kill -0 "$WORKER_PID" 2>/dev/null; then
+              echo "::warning::FBuildWorker exited unexpectedly"
+              break
+            fi
+
+            STATE=$(gh api \
+              "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}/jobs?per_page=100" \
+              2>/dev/null \
+              | jq -r --arg job "$BUILD_JOB_NAME" --arg step "$BUILD_STEP_NAME" '
+                (.jobs // [] | map(select(.name == $job)) | .[0]) as $j
+                | if $j == null then "pending"
+                  elif $j.status == "completed" then "done:job:" + ($j.conclusion // "unknown")
+                  elif (($j.steps // [] | map(select(.name == $step and .status == "completed")) | length) > 0) then "done:step"
+                  else "running"
+                  end
+              ' 2>/dev/null | tr -d '\r' || echo "api_error")
+
+            if [[ "$STATE" == done:* ]]; then
+              echo "Coordinator finished (${STATE}); shutting down worker."
+              break
+            fi
+            sleep 10
+          done
 
   build:
-    name: ${{ fromJson(needs.prepare.outputs.shards) > 1 && format('build (shard {0}/{1})', matrix.shard, needs.prepare.outputs.shards) || 'build' }}
+    name: build (${{ needs.prepare.outputs.total_nodes }}-node)
     needs: prepare
     if: needs.prepare.outputs.should_build == 'true'
     runs-on: windows-2025
-    strategy:
-      fail-fast: true
-      matrix:
-        shard: ${{ fromJson(needs.prepare.outputs.shard_indices) }}
+    timeout-minutes: 60
     steps:
       - name: Checkout ci repo
         uses: actions/checkout@v7
 
-      - name: Build Go wrappers
+      - name: Build Go helpers
         shell: bash
-        env:
-          SHARD_NUM: ${{ matrix.shard }}
-          SHARDS: ${{ needs.prepare.outputs.shards }}
         run: |
           set -euo pipefail
-          if [ "$SHARD_NUM" -eq 1 ]; then
-            go build -o "${RUNNER_TEMP}/qmlcachegen-cache.exe" ./cmd/qmlcachegen-cache
-            ls -lh "${RUNNER_TEMP}/qmlcachegen-cache.exe"
+          go build -o "${RUNNER_TEMP}/qmlcachegen-cache.exe" ./cmd/qmlcachegen-cache
+          go build -o "${RUNNER_TEMP}/fbuild-unity-order.exe" ./cmd/fbuild-unity-order
+          go build -o "${RUNNER_TEMP}/fbuild-progress.exe" ./cmd/fbuild-progress
+          cp ./scripts/resolve_msvc_extra_files.py "${RUNNER_TEMP}/resolve_msvc_extra_files.py"
+          ls -lh "${RUNNER_TEMP}/qmlcachegen-cache.exe" "${RUNNER_TEMP}/fbuild-unity-order.exe" "${RUNNER_TEMP}/fbuild-progress.exe"
+
+      - name: Install FASTBuild
+        shell: bash
+        run: |
+          set -euo pipefail
+          TEMP_POSIX="$(cygpath -u "${RUNNER_TEMP}")"
+          FBUILD_DIR="${TEMP_POSIX}/fastbuild"
+          mkdir -p "$FBUILD_DIR"
+          curl -fsSL -o "${TEMP_POSIX}/fastbuild.zip" \
+            "https://www.fastbuild.org/downloads/v${FASTBUILD_VERSION}/FASTBuild-Windows-x64-v${FASTBUILD_VERSION}.zip"
+          7z x -y "${TEMP_POSIX}/fastbuild.zip" "-o$(cygpath -w "$FBUILD_DIR")" >/dev/null
+          FBUILD_EXE=$(find "$FBUILD_DIR" -iname "FBuild.exe" -print -quit)
+          if [ -z "$FBUILD_EXE" ]; then
+            echo "::error::FBuild.exe not found in extracted archive"
+            exit 1
           fi
-          if [ "$SHARDS" -gt 1 ]; then
-            mkdir -p "${RUNNER_TEMP}/ninja-shim"
-            go build -o "${RUNNER_TEMP}/ninja-shim/ninja.exe" ./cmd/ninja-shard
-            ls -lh "${RUNNER_TEMP}/ninja-shim/ninja.exe"
-          fi
+          FBUILD_BIN_DIR="$(dirname "$FBUILD_EXE")"
+          echo "$(cygpath -w "$FBUILD_BIN_DIR")" >> "$GITHUB_PATH"
+          "$FBUILD_EXE" -version
 
       - name: Checkout MuseScore
         uses: actions/checkout@v7
@@ -258,11 +401,14 @@ jobs:
           bash ./buildscripts/ci/tools/make_build_mode_env.sh -e workflow_dispatch -m devel
           BUILD_MODE=$(cat ./build.artifacts/env/build_mode.env)
           bash ./buildscripts/ci/tools/make_build_number.sh "$BUILD_NUMBER"
+          bash ./buildscripts/ci/tools/make_revision_env.sh
+          MUSESCORE_REVISION=$(tr -d '\r\n' < ./build.artifacts/env/build_revision.env)
 
           UPLOAD_ARTIFACT_NAME="$(tr '":<>|*?/\\' '_' <<< "MU4_${BUILD_NUMBER}_Win_portable_${BRANCH_SLUG}_${SHORT_SHA}")"
           {
             echo "BUILD_MODE=${BUILD_MODE}"
             echo "BUILD_NUMBER=${BUILD_NUMBER}"
+            echo "MUSESCORE_REVISION=${MUSESCORE_REVISION}"
             echo "UPLOAD_ARTIFACT_NAME=${UPLOAD_ARTIFACT_NAME}"
           } >> "$GITHUB_ENV"
 
@@ -288,7 +434,7 @@ jobs:
           py7zrversion: "@git+https://github.com/miurahr/py7zr.git"
 
       - name: Save clean Qt cache on miss
-        if: steps.restore-qt.outputs.cache-hit != 'true' && matrix.shard == 1
+        if: steps.restore-qt.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
           path: ${{ env.QT_BASE_DIR }}
@@ -298,7 +444,6 @@ jobs:
         shell: bash
         env:
           QT_VERSION: ${{ needs.prepare.outputs.qt_version }}
-          SHARD_NUM: ${{ matrix.shard }}
         run: |
           set -euo pipefail
           QT_ROOT_WIN="${QT_BASE_DIR}\\${QT_VERSION}\\msvc2022_64"
@@ -311,10 +456,6 @@ jobs:
             echo "QML2_IMPORT_PATH=${QT_ROOT_WIN}\\qml"
           } >> "$GITHUB_ENV"
           echo "${QT_ROOT_WIN}\\bin" >> "$GITHUB_PATH"
-
-          if [ "$SHARD_NUM" -ne 1 ]; then
-            exit 0
-          fi
 
           if [ ! -f "${QT_BIN_POSIX}/qmlcachegen.exe" ]; then
             echo "::error::qmlcachegen.exe not found at ${QT_BIN_POSIX}"
@@ -332,6 +473,8 @@ jobs:
           REAL_WIN="$(cygpath -w "${QT_BIN_POSIX}/qmlcachegen.real.exe")"
 
           mkdir -p "$(cygpath -u "$QMLCACHE_DIR")"
+          mkdir -p "$(cygpath -u "$FBUILD_CACHE_DIR")"
+          mkdir -p "$(cygpath -u "$FASTBUILD_TEMP_PATH")"
 
           {
             echo "QMLCACHEGEN_REAL=${REAL_WIN}"
@@ -342,20 +485,20 @@ jobs:
             echo "QMLCACHEGEN_BIN_HASH=${BIN_HASH}"
           } >> "$GITHUB_ENV"
 
-      - name: Restore ccache
-        id: restore-ccache
+      - name: Restore FASTBuild cache
+        id: restore-fbuild
         if: inputs.clean_cache != true
         uses: actions/cache/restore@v6
         with:
-          path: ${{ github.workspace }}/.ccache
-          key: ccache-win-qt${{ needs.prepare.outputs.qt_version }}-${{ needs.prepare.outputs.branch_slug }}-${{ needs.prepare.outputs.short_sha }}-
+          path: ${{ env.FBUILD_CACHE_DIR }}
+          key: fbuild-win-qt${{ needs.prepare.outputs.qt_version }}-std-${{ needs.prepare.outputs.branch_slug }}-${{ needs.prepare.outputs.short_sha }}-
           restore-keys: |
-            ccache-win-qt${{ needs.prepare.outputs.qt_version }}-${{ needs.prepare.outputs.branch_slug }}-
-            ccache-win-qt${{ needs.prepare.outputs.qt_version }}-${{ needs.prepare.outputs.base_ref }}-
+            fbuild-win-qt${{ needs.prepare.outputs.qt_version }}-std-${{ needs.prepare.outputs.branch_slug }}-
+            fbuild-win-qt${{ needs.prepare.outputs.qt_version }}-std-${{ needs.prepare.outputs.base_ref }}-
 
       - name: Restore qmlcachegen cache
         id: restore-qmlcache
-        if: matrix.shard == 1 && inputs.clean_cache != true
+        if: inputs.clean_cache != true
         uses: actions/cache/restore@v6
         with:
           path: ${{ env.QMLCACHE_DIR }}
@@ -364,31 +507,10 @@ jobs:
             qmlcache-win-qt${{ needs.prepare.outputs.qt_version }}-${{ needs.prepare.outputs.branch_slug }}-
             qmlcache-win-qt${{ needs.prepare.outputs.qt_version }}-${{ needs.prepare.outputs.base_ref }}-
 
-      - name: Setup ccache
-        shell: bash
-        run: |
-          set -euo pipefail
-          choco install -y ccache
-          echo "C:\\ProgramData\\chocolatey\\bin" >> "$GITHUB_PATH"
-          export PATH="/c/ProgramData/chocolatey/bin:$PATH"
-          which ccache
-          ccache --version | head -n 1
-          if [ -f "./muse/buildscripts/ci/tools/setup_ccache_config.sh" ]; then
-            bash ./muse/buildscripts/ci/tools/setup_ccache_config.sh
-          else
-            bash ./buildscripts/ci/tools/setup_ccache_config.sh
-          fi
-
       - name: Setup Windows build environment
         shell: cmd
-        env:
-          SHARD_NUM: ${{ matrix.shard }}
         run: |
-          if "%SHARD_NUM%" == "1" (
-            CALL buildscripts\ci\windows\setup.bat --portable ON || exit /b 1
-          ) else (
-            CALL buildscripts\ci\windows\setup.bat || exit /b 1
-          )
+          CALL buildscripts\ci\windows\setup.bat --portable ON || exit /b 1
 
       - name: Generate _en.ts files
         shell: bash
@@ -402,199 +524,147 @@ jobs:
             bash ./tools/translations/run_lupdate.sh
           fi
 
-      - name: Prepare shard ninja hook and ccache marker
-        if: fromJson(needs.prepare.outputs.shards) > 1
-        shell: bash
-        env:
-          SHARD_NUM: ${{ matrix.shard }}
-        run: |
-          set -euo pipefail
-          TEMP_POSIX="$(cygpath -u "${RUNNER_TEMP}")"
-          touch "${TEMP_POSIX}/ccache-marker"
-          SHIM_POSIX="${TEMP_POSIX}/ninja-shim"
-          cat > "${TEMP_POSIX}/shard-env.sh" <<EOF
-          if [ -z "\${NINJA_REAL:-}" ]; then
-            REAL_POSIX="\$(command -v ninja)"
-            printf '%s\n' "\$REAL_POSIX" > "${TEMP_POSIX}/ninja-real.path"
-            export NINJA_REAL="\$(cygpath -w "\$REAL_POSIX")"
-            export PATH="${SHIM_POSIX}:\$PATH"
-          fi
-          EOF
-          {
-            echo "SHARD_BASH_ENV=${TEMP_POSIX}/shard-env.sh"
-            echo "NINJA_SHARD_INDEX=$((SHARD_NUM - 1))"
-          } >> "$GITHUB_ENV"
-
-      - name: Compile C/C++ shard
-        if: fromJson(needs.prepare.outputs.shards) > 1
-        shell: cmd
-        env:
-          BASH_ENV: ${{ env.SHARD_BASH_ENV }}
-          NINJA_SHARD_COUNT: ${{ needs.prepare.outputs.shards }}
-        run: |
-          findstr /C:"--debug_info" buildscripts\ci\windows\build.bat >nul 2>&1
-          if %ERRORLEVEL% == 0 (
-            CALL buildscripts\ci\windows\build.bat --portable ON -n %BUILD_NUMBER% --debug_info OFF || exit /b 1
-          ) else (
-            CALL buildscripts\ci\windows\build.bat --portable ON -n %BUILD_NUMBER% || exit /b 1
-          )
-
-      - name: Pack new ccache entries (helper shards)
-        id: pack-delta
-        if: matrix.shard != 1
-        shell: bash
-        env:
-          SHARD_NUM: ${{ matrix.shard }}
-        run: |
-          set -euo pipefail
-          ccache -sv || true
-          TEMP_POSIX="$(cygpath -u "${RUNNER_TEMP}")"
-          CCACHE_POSIX="$(cygpath -u "${GITHUB_WORKSPACE}/.ccache")"
-          LIST_FILE="${TEMP_POSIX}/delta-files.txt"
-          TAR_FILE="${TEMP_POSIX}/ccache-shard-${SHARD_NUM}.tar"
-
-          # Collect only immutable content-addressed ccache objects created in this shard.
-          (
-            cd "$CCACHE_POSIX"
-            find . -mindepth 3 -type f -newer "${TEMP_POSIX}/ccache-marker" ! -name "*.tmp*" ! -name "stats" | sort > "$LIST_FILE"
-          )
-
-          FILE_COUNT=$(wc -l < "$LIST_FILE" | tr -d ' ')
-          echo "Shard ${SHARD_NUM}: ${FILE_COUNT} new ccache files"
-          if [ "$FILE_COUNT" -gt 0 ]; then
-            tar -cf "$TAR_FILE" -C "$CCACHE_POSIX" -T "$LIST_FILE"
-            ls -lh "$TAR_FILE"
-            echo "has_delta=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "has_delta=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Upload ccache shard delta (helper shards)
-        if: matrix.shard != 1 && steps.pack-delta.outputs.has_delta == 'true'
-        uses: actions/upload-artifact@v7
+      - name: Connect to Tailscale
+        if: needs.prepare.outputs.dist_enabled == 'true'
+        uses: tailscale/github-action@v4
         with:
-          name: ccache-shard-${{ matrix.shard }}
-          path: ${{ runner.temp }}/ccache-shard-${{ matrix.shard }}.tar
-          compression-level: 0
-          retention-days: 1
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:ci
+          hostname: fbc-${{ github.run_id }}-${{ github.run_attempt }}
 
-      - name: Wait for helper shards and merge ccache deltas
-        if: matrix.shard == 1 && fromJson(needs.prepare.outputs.shards) > 1
+      - name: Discover FASTBuild workers
+        if: needs.prepare.outputs.dist_enabled == 'true'
         shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
-          SHARDS: ${{ needs.prepare.outputs.shards }}
+          EXPECTED_WORKERS: ${{ needs.prepare.outputs.worker_count }}
+          WORKER_PREFIX: fbw-${{ github.run_id }}-${{ github.run_attempt }}-
         run: |
           set -euo pipefail
-          EXPECTED=$((SHARDS - 1))
-          echo "Waiting for ${EXPECTED} helper shards to complete..."
+          python3 - <<'PY'
+          import json
+          import os
+          import shutil
+          import socket
+          import subprocess
+          import sys
+          import time
 
-          while true; do
-            JOBS_JSON=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs?per_page=100" --paginate \
-              | jq -s 'map(.jobs) | add // []')
+          expected = int(os.environ["EXPECTED_WORKERS"])
+          prefix = os.environ["WORKER_PREFIX"].lower()
+          port = int(os.environ["FASTBUILD_PORT"])
 
-            FAILED=$(printf '%s' "$JOBS_JSON" | jq -r '
-              map(select(.name | test("^build \\(shard ([2-9]|[1-9][0-9]+)/")))
-              | map(select(.status == "completed" and .conclusion != "success"))
-              | length
-            ' | tr -d '\r')
-            if [ "$FAILED" -gt 0 ]; then
-              echo "::error::One or more helper shards failed."
-              exit 1
-            fi
+          ts = shutil.which("tailscale") or r"C:\Program Files\Tailscale\tailscale.exe"
+          if not os.path.exists(ts):
+              print(f"::warning::tailscale CLI not found at {ts}; falling back to local build")
+              sys.exit(0)
 
-            DONE=$(printf '%s' "$JOBS_JSON" | jq -r '
-              map(select(.name | test("^build \\(shard ([2-9]|[1-9][0-9]+)/")))
-              | map(select(.status == "completed" and .conclusion == "success"))
-              | length
-            ' | tr -d '\r')
-            echo "Helper shards completed: ${DONE} / ${EXPECTED}"
-            if [ "$DONE" -ge "$EXPECTED" ]; then
-              break
-            fi
-            sleep 10
-          done
+          def probe(ip: str) -> bool:
+              try:
+                  with socket.create_connection((ip, port), timeout=2.0):
+                      return True
+              except OSError:
+                  return False
 
-          TEMP_POSIX="$(cygpath -u "${RUNNER_TEMP}")"
-          SHARD_DIR="${TEMP_POSIX}/ccache-shards"
-          CCACHE_POSIX="$(cygpath -u "${GITHUB_WORKSPACE}/.ccache")"
-          mkdir -p "$SHARD_DIR"
+          deadline = time.time() + 90.0
+          ready: dict[str, str] = {}
+          while time.time() < deadline:
+              out = subprocess.check_output([ts, "status", "--json"], text=True)
+              status = json.loads(out)
+              peers = status.get("Peer") or {}
+              for peer in peers.values():
+                  host = (peer.get("HostName") or "").lower()
+                  if not host.startswith(prefix) or not peer.get("Online"):
+                      continue
+                  ipv4 = next((ip for ip in (peer.get("TailscaleIPs") or []) if "." in ip), "")
+                  if ipv4 and host not in ready and probe(ipv4):
+                      ready[host] = ipv4
+                      print(f"Worker ready: {host} ({ipv4}:{port})")
+              if len(ready) >= expected:
+                  break
+              time.sleep(3.0)
 
-          ARTIFACT_NAMES=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts?per_page=100" \
-            --jq '.artifacts[] | select(.name | startswith("ccache-shard-")) | .name' | tr -d '\r')
+          if not ready:
+              print("::warning::No FASTBuild workers reachable; falling back to local build")
+              sys.exit(0)
 
-          MERGED=0
-          for name in $ARTIFACT_NAMES; do
-            DEST="${SHARD_DIR}/${name}"
-            mkdir -p "$DEST"
-            for attempt in 1 2 3; do
-              if gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" --name "$name" --dir "$DEST"; then
-                break
-              fi
-              if [ "$attempt" -eq 3 ]; then
-                echo "::error::Failed to download artifact ${name}"
-                exit 1
-              fi
-              sleep 5
-            done
+          ordered_ips = [ready[h] for h in sorted(ready)]
+          workers_env = ";".join(ordered_ips)
+          print(f"Discovered {len(ordered_ips)}/{expected} workers: {workers_env}")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as fh:
+              fh.write(f"FASTBUILD_WORKERS={workers_env}\n")
+          PY
 
-            shopt -s nullglob
-            for archive in "$DEST"/ccache-shard-*.tar; do
-              tar -xf "$archive" -C "$CCACHE_POSIX"
-              MERGED=$((MERGED + 1))
-            done
-          done
-
-          echo "Merged ${MERGED} ccache shard archives into ${CCACHE_POSIX}"
-          ccache --cleanup
-          rm -f build.release/shard.ninja
-
-          # Point CMakeCache.txt back to the original ninja.exe location (avoiding copying
-          # Chocolatey shims, which resolve their target binary relative to their install path).
-          REAL_NINJA_POSIX="$(tr -d '\r\n' < "${TEMP_POSIX}/ninja-real.path")"
-          REAL_NINJA_CMAKE="$(cygpath -m "$REAL_NINJA_POSIX")"
-          sed -i "s|^CMAKE_MAKE_PROGRAM:FILEPATH=.*|CMAKE_MAKE_PROGRAM:FILEPATH=${REAL_NINJA_CMAKE}|" build.release/CMakeCache.txt
-          grep "^CMAKE_MAKE_PROGRAM:" build.release/CMakeCache.txt
-
-      - name: Build Portable
-        if: matrix.shard == 1
+      - name: Configure and build with FASTBuild
         shell: cmd
         run: |
-          findstr /C:"--debug_info" buildscripts\ci\windows\build.bat >nul 2>&1
-          if %ERRORLEVEL% == 0 (
-            CALL buildscripts\ci\windows\build.bat --portable ON -n %BUILD_NUMBER% --debug_info OFF || exit /b 1
-          ) else (
-            CALL buildscripts\ci\windows\build.bat --portable ON -n %BUILD_NUMBER% || exit /b 1
+          SET VC_TOOLS_COMPONENT=Microsoft.VisualStudio.Component.VC.Tools.x86.x64
+          SET VSWHERE="C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+          FOR /f "usebackq tokens=*" %%i in (`%VSWHERE% -latest -products * -requires %VC_TOOLS_COMPONENT% -property installationPath`) do (
+            SET VS_INSTALL_DIR=%%i
           )
+          ECHO VS_INSTALL_DIR: %VS_INSTALL_DIR%
+          CALL "%VS_INSTALL_DIR%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
 
-      - name: Show cache stats
-        if: always() && matrix.shard == 1
-        shell: bash
-        run: |
-          set -euo pipefail
-          ccache -sv || true
-          CCACHE_HITS=$(ccache -s 2>/dev/null | grep -m1 -E '^ *Hits:' | sed -E 's/^ *Hits: *//' | tr -d '\r' || echo "n/a")
-          QML_STATS=$("${RUNNER_TEMP}/qmlcachegen-cache.exe" --qmlcachegen-cache-stats | tr -d '\r' || echo "n/a")
-          echo "$QML_STATS"
+          cmake --version
+          FBuild.exe -version
+          ECHO FASTBUILD_WORKERS: %FASTBUILD_WORKERS%
 
-          {
-            echo "### Build Summary"
-            echo "- Target: \`${{ needs.prepare.outputs.repository }}@${{ needs.prepare.outputs.ref }}\` (\`${{ needs.prepare.outputs.short_sha }}\`)"
-            echo "- Shards: \`${{ needs.prepare.outputs.shards }}\`"
-            echo "- Qt: \`${{ needs.prepare.outputs.qt_version }}\` (cache hit: \`${{ steps.restore-qt.outputs.cache-hit || 'false' }}\`)"
-            echo "- ccache: restored \`${{ steps.restore-ccache.outputs.cache-matched-key || 'none' }}\`, hits: \`${CCACHE_HITS}\`"
-            echo "- ${QML_STATS} (restored \`${{ steps.restore-qmlcache.outputs.cache-matched-key || 'none' }}\`)"
-          } >> "$GITHUB_STEP_SUMMARY"
+          python3 "%RUNNER_TEMP%\resolve_msvc_extra_files.py" "%RUNNER_TEMP%\msvc-extra-files.txt" || exit /b 1
+
+          mkdir build.release
+          cd build.release
+
+          REM Define CMAKE_UNITY_BUILD=OFF so the FASTBuild generator enables per-target UNITY_BUILD ON modules while keeping third-party targets non-unity.
+          cmake .. -G FASTBuild ^
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo ^
+            -DCMAKE_INSTALL_PREFIX=../build.install/App/MuseScore ^
+            -DMUSESCORE_BUILD_CONFIGURATION=app-portable ^
+            -DMUSE_APP_BUILD_MODE=dev ^
+            -DCMAKE_BUILD_NUMBER=%BUILD_NUMBER% ^
+            -DMUSESCORE_REVISION=%MUSESCORE_REVISION% ^
+            -DMUE_RUN_LRELEASE=ON ^
+            -DMUE_RUN_WINDEPLOYQT=ON ^
+            -DMUSE_MODULE_UPDATE=ON ^
+            -DMUE_DOWNLOAD_SOUNDFONT=ON ^
+            -DMUSE_ENABLE_UNIT_TESTS=OFF ^
+            -DMUSE_ENABLE_UNIT_TESTS_CODE_COVERAGE=OFF ^
+            -DMUSE_MODULE_DIAGNOSTICS_CRASHPAD_CLIENT=OFF ^
+            -DMUSE_MODULE_DIAGNOSTICS_CRASHREPORT_URL= ^
+            -DMUSE_MODULE_GLOBAL_LOGGER_DEBUGLEVEL=OFF ^
+            -DMUSE_MODULE_VST=ON ^
+            -DMUSE_MODULE_NETWORK_WEBSOCKET=ON ^
+            -DMUSE_MODULE_AUDIO_PIPEWIRE=OFF ^
+            -DCMAKE_SKIP_RPATH=OFF ^
+            -DCMAKE_UNITY_BUILD=OFF ^
+            -DMUSE_COMPILE_USE_UNITY=ON ^
+            -DMUSE_COMPILE_USE_PCH=OFF ^
+            -DMUSE_COMPILE_USE_COMPILER_CACHE=OFF ^
+            -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT= ^
+            -DCMAKE_FASTBUILD_CACHE_PATH=D:/a/.fbuild-cache ^
+            -DCMAKE_FASTBUILD_USE_LIGHTCACHE=OFF || exit /b 1
+
+          "%RUNNER_TEMP%\fbuild-unity-order.exe" ^
+            -msvc-extra-files "%RUNNER_TEMP%\msvc-extra-files.txt" ^
+            -stats-out "%RUNNER_TEMP%\fbuild-stats.json" ^
+            fbuild.bff || exit /b 1
+
+          IF DEFINED FASTBUILD_WORKERS (
+            "%RUNNER_TEMP%\fbuild-progress.exe" -stats "%RUNNER_TEMP%\fbuild-stats.json" -strip-prefix "%CD%" -- FBuild.exe -config fbuild.bff -cache -dist -distverbose -summary all || exit /b 1
+          ) ELSE (
+            "%RUNNER_TEMP%\fbuild-progress.exe" -stats "%RUNNER_TEMP%\fbuild-stats.json" -strip-prefix "%CD%" -- FBuild.exe -config fbuild.bff -cache -summary all || exit /b 1
+          )
+          cmake --install . || exit /b 1
 
       - name: Generate PortableApps launcher
-        if: matrix.shard == 1 && needs.prepare.outputs.is_warmup != 'true'
+        if: needs.prepare.outputs.is_warmup != 'true'
         shell: cmd
         run: |
           CALL C:\portableappslauncher\Launcher\PortableApps.comLauncherGenerator.exe %CD%\build.install || exit /b 1
           dir /b build.install\*.exe || exit /b 1
 
       - name: Upload PortableApps artifact
-        if: matrix.shard == 1 && needs.prepare.outputs.is_warmup != 'true'
+        if: needs.prepare.outputs.is_warmup != 'true'
         uses: actions/upload-artifact@v7
         with:
           name: ${{ env.UPLOAD_ARTIFACT_NAME }}
@@ -602,56 +672,58 @@ jobs:
           compression-level: 1
           retention-days: 7
 
-      - name: Prepare caches for saving
+      - name: Prepare caches and write summary
         id: prepare-save
-        if: always() && matrix.shard == 1
+        if: always()
         shell: bash
         run: |
           set -euo pipefail
-          ccache --recompress 10 || true
+          if [ -f "build.release/fbuild.bff" ]; then
+            FBuild.exe -config build.release/fbuild.bff -cachetrim 512 || true
+          fi
           "${RUNNER_TEMP}/qmlcachegen-cache.exe" --qmlcachegen-cache-prune --max-mb 256 || true
 
-          CCACHE_POSIX="$(cygpath -u "${GITHUB_WORKSPACE}/.ccache")"
-          QMLCACHE_POSIX="$(cygpath -u "${QMLCACHE_DIR}")"
+          QML_STATS=$("${RUNNER_TEMP}/qmlcachegen-cache.exe" --qmlcachegen-cache-stats | tr -d '\r' || echo "n/a")
+          echo "$QML_STATS"
 
-          CCACHE_FILES=$(find "$CCACHE_POSIX" -mindepth 3 -type f -print -quit 2>/dev/null | wc -l | tr -d ' ')
-          QMLCACHE_FILES=$(find "$QMLCACHE_POSIX" -name "*.meta.json" -type f -print -quit 2>/dev/null | wc -l | tr -d ' ')
+          FBUILD_POSIX="$(cygpath -u "$FBUILD_CACHE_DIR")"
+          QMLCACHE_POSIX="$(cygpath -u "$QMLCACHE_DIR")"
+          FBUILD_SIZE=$(du -sh "$FBUILD_POSIX" 2>/dev/null | awk '{print $1}' || echo "0")
+          FBUILD_COUNT=$(find "$FBUILD_POSIX" -type f 2>/dev/null | wc -l | tr -d ' ')
+          QMLCACHE_FILES=$(find "$QMLCACHE_POSIX" -name "*.meta.json" -type f 2>/dev/null | wc -l | tr -d ' ')
+          echo "FASTBuild cache: ${FBUILD_COUNT} files (${FBUILD_SIZE})"
+
+          {
+            echo "### Build Summary"
+            echo "- Target: \`${{ needs.prepare.outputs.repository }}@${{ needs.prepare.outputs.ref }}\` (\`${{ needs.prepare.outputs.short_sha }}\`)"
+            echo "- Nodes: \`${{ needs.prepare.outputs.total_nodes }}\` (distributed: \`${{ needs.prepare.outputs.dist_enabled }}\`)"
+            echo "- Qt: \`${{ needs.prepare.outputs.qt_version }}\` (cache hit: \`${{ steps.restore-qt.outputs.cache-hit || 'false' }}\`)"
+            echo "- FASTBuild cache: restored \`${{ steps.restore-fbuild.outputs.cache-matched-key || 'none' }}\`, saved \`${FBUILD_COUNT}\` files (\`${FBUILD_SIZE}\`)"
+            echo "- ${QML_STATS} (restored \`${{ steps.restore-qmlcache.outputs.cache-matched-key || 'none' }}\`)"
+          } >> "$GITHUB_STEP_SUMMARY"
 
           {
             echo "TS=$(date -u +"%Y%m%d-%H%M%S")"
-            echo "has_ccache=$([ "$CCACHE_FILES" -gt 0 ] && echo true || echo false)"
+            echo "has_fbuild_cache=$([ "$FBUILD_COUNT" -gt 0 ] && echo true || echo false)"
             echo "has_qmlcache=$([ "$QMLCACHE_FILES" -gt 0 ] && echo true || echo false)"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Save ccache
-        if: always() && matrix.shard == 1 && steps.prepare-save.outputs.has_ccache == 'true'
+      - name: Save FASTBuild cache
+        if: always() && steps.prepare-save.outputs.has_fbuild_cache == 'true'
         uses: actions/cache/save@v6
         with:
-          path: ${{ github.workspace }}/.ccache
-          key: ccache-win-qt${{ needs.prepare.outputs.qt_version }}-${{ needs.prepare.outputs.branch_slug }}-${{ needs.prepare.outputs.short_sha }}-${{ steps.prepare-save.outputs.TS }}
+          path: ${{ env.FBUILD_CACHE_DIR }}
+          key: fbuild-win-qt${{ needs.prepare.outputs.qt_version }}-std-${{ needs.prepare.outputs.branch_slug }}-${{ needs.prepare.outputs.short_sha }}-${{ steps.prepare-save.outputs.TS }}
 
       - name: Save qmlcachegen cache
-        if: always() && matrix.shard == 1 && steps.prepare-save.outputs.has_qmlcache == 'true'
+        if: always() && steps.prepare-save.outputs.has_qmlcache == 'true'
         uses: actions/cache/save@v6
         with:
           path: ${{ env.QMLCACHE_DIR }}
           key: qmlcache-win-qt${{ needs.prepare.outputs.qt_version }}-${{ needs.prepare.outputs.branch_slug }}-${{ needs.prepare.outputs.short_sha }}-${{ steps.prepare-save.outputs.TS }}
 
-      - name: Delete temporary shard artifacts
-        if: always() && matrix.shard == 1 && fromJson(needs.prepare.outputs.shards) > 1
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          IDS=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts?per_page=100" \
-            --jq '.artifacts[] | select(.name | startswith("ccache-shard-")) | .id' | tr -d '\r')
-          for id in $IDS; do
-            gh api -X DELETE "repos/${GITHUB_REPOSITORY}/actions/artifacts/${id}" >/dev/null || true
-          done
-
       - name: Clean up superseded caches
-        if: always() && matrix.shard == 1
+        if: always()
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -662,7 +734,7 @@ jobs:
 
           # Keep only the newest entry per (cache_type, qt_version, branch_slug).
           DELETE_IDS=$(printf '%s' "$CACHES" | jq -r '
-            map(select(.key | test("^(ccache|qmlcache)-win-qt[^-]+-.+-[0-9a-f]{12}-[0-9]{8}-[0-9]{6}$")))
+            map(select(.key | test("^(fbuild-win-qt[^-]+-std|qmlcache-win-qt[^-]+)-.+-[0-9a-f]{12}-[0-9]{8}-[0-9]{6}$")))
             | map(. + {
                 group: (.key | sub("-[0-9a-f]{12}-[0-9]{8}-[0-9]{6}$"; ""))
               })
