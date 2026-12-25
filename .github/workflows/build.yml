@@ -1258,7 +1258,6 @@ jobs:
           ) ELSE (
             "%RUNNER_TEMP%\fbuild-progress.exe" -stats "%RUNNER_TEMP%\fbuild-stats.json" -strip-prefix "%CD%" -- FBuild.exe -config fbuild.bff -cache -summary all || exit /b 1
           )
-          python3 "%RUNNER_TEMP%\upstream_cmake_configure.py" --mode fix-manifests --build-dir . || exit /b 1
           cmake --install . || exit /b 1
           python3 "%RUNNER_TEMP%\cmake_skeleton_cache.py" --mode save-lrelease --pending-json "%RUNNER_TEMP%\lrelease-pending.json" --cache-dir "%LRELEASE_CACHE_DIR%" > "%RUNNER_TEMP%\lrelease-save.log" && type "%RUNNER_TEMP%\lrelease-save.log"
           GOTO BUILD_DONE
@@ -1298,8 +1297,6 @@ jobs:
           ) ELSE (
             FBuild.exe -config fbuild.bff -cache -summary all || (python3 "%RUNNER_TEMP%\shard_sync.py" --mode shutdown --port %FASTBUILD_PORT% & type "%SYNC_LOG%" & exit /b 1)
           )
-
-          python3 "%RUNNER_TEMP%\upstream_cmake_configure.py" --mode fix-manifests --build-dir . || (python3 "%RUNNER_TEMP%\shard_sync.py" --mode shutdown --port %FASTBUILD_PORT% & type "%SYNC_LOG%" & exit /b 1)
 
           cmake --install . || (python3 "%RUNNER_TEMP%\shard_sync.py" --mode shutdown --port %FASTBUILD_PORT% & type "%SYNC_LOG%" & exit /b 1)
 

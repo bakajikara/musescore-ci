@@ -129,49 +129,6 @@ ninja install
             self.assertIn("-DCMAKE_LINKER=C:/Program Files/LLVM/bin/lld-link.exe", captured)
             self.assertIn("-DCMAKE_EXE_LINKER_FLAGS=/MANIFESTUAC:NO", captured)
 
-    def test_validate_embedded_manifest_rejects_lld_link_ms_asmv1_bug(self) -> None:
-        broken_lld_manifest = b"""MZ\x90\x00dummy<assembly xmlns:asmv3="urn:schemas-microsoft-com:asm.v3" xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <ms_asmv1:trustInfo xmlns="urn:schemas-microsoft-com:asm.v3" xmlns:ms_asmv1="urn:schemas-microsoft-com:asm.v1">
-    <ms_asmv1:security>
-      <ms_asmv1:requestedPrivileges>
-        <ms_asmv1:requestedExecutionLevel ms_asmv1:level="asInvoker" ms_asmv1:uiAccess="false"/>
-      </ms_asmv1:requestedPrivileges>
-    </ms_asmv1:security>
-  </ms_asmv1:trustInfo>
-</assembly>\x00"""
-        with self.assertRaises(ValueError):
-            ucc.validate_embedded_manifest_bytes(broken_lld_manifest)
-
-    def test_validate_embedded_manifest_accepts_clean_windows_sxs_manifest(self) -> None:
-        valid_manifest = b"""MZ\x90\x00dummy<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0" xmlns:asmv3="urn:schemas-microsoft-com:asm.v3">
-  <assemblyIdentity type="win32" name="Muse.MuseScore.MuseScore" version="4.8.0.0" />
-  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
-    <security>
-      <requestedPrivileges>
-        <requestedExecutionLevel level="asInvoker" uiAccess="false" />
-      </requestedPrivileges>
-    </security>
-  </trustInfo>
-</assembly>\x00"""
-        xml_out = ucc.validate_embedded_manifest_bytes(valid_manifest)
-        self.assertIn('level="asInvoker"', xml_out)
-
-    def test_find_manifest_exe_pairs_across_subdirectories(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            os.makedirs(os.path.join(tmp, "src", "app"))
-            os.makedirs(os.path.join(tmp, "CMakeFiles", "CompilerId"))
-            exe_path = os.path.join(tmp, "MuseScore4.exe")
-            manifest_path = os.path.join(tmp, "src", "app", "MuseScore4.manifest")
-            with open(exe_path, "wb") as fh:
-                fh.write(b"MZ")
-            with open(manifest_path, "w", encoding="utf-8") as fh:
-                fh.write("<assembly/>")
-            with open(os.path.join(tmp, "CMakeFiles", "CompilerId", "a.exe"), "wb") as fh:
-                fh.write(b"MZ")
-            pairs = ucc.find_manifest_exe_pairs(tmp)
-            self.assertEqual(pairs, [(exe_path, manifest_path)])
-
 
 if __name__ == "__main__":
     unittest.main()

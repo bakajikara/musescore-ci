@@ -5,16 +5,14 @@ This document tracks workarounds currently applied in `musescore-fast-build` to 
 ## 1. `lld-link.exe` Windows SxS manifest corruption (`ms_asmv1:level`)
 
 - **Where**:
-  - `scripts/upstream_cmake_configure.py` (`rewrite_cmake_args`, `cmd_fix_manifests`, `validate_embedded_manifest_bytes`)
-  - `.github/workflows/build.yml` (`Configure and build with FASTBuild`)
+  - `scripts/upstream_cmake_configure.py` (`rewrite_cmake_args`, `_run_direct_fallback`)
 - **What**:
   - Appends `/MANIFESTUAC:NO` to `CMAKE_EXE_LINKER_FLAGS` when `lld-link.exe` is used.
-  - Re-embeds `MuseScore4.manifest` into `MuseScore4.exe` (`RT_MANIFEST #1`) right after linking via Windows SDK `mt.exe`, then extracts and validates `RT_MANIFEST #1` to guarantee no `ms_asmv1:` prefix and an unprefixed `level=` attribute on `requestedExecutionLevel`.
 - **Why**:
   - LLVM `< 21.1.5` (`lld-link.exe` preinstalled on `windows-2025` runners) synthesizes an internal `trustInfo` block in the `urn:schemas-microsoft-com:asm.v1` namespace and merges it with MuseScore's `app_win.manifest.in` (`urn:schemas-microsoft-com:asm.v3`), producing `<ms_asmv1:requestedExecutionLevel ms_asmv1:level="asInvoker" .../>`. Windows Side-by-Side rejects prefixed `level` attributes at launch (`ERROR_SXS_CANT_GEN_ACTCTX`).
   - Upstream references: `llvm/llvm-project#120394`, `cmake/cmake#27064`.
 - **When removable**:
-  - Once GitHub's Windows runner images ship LLVM `>= 21.1.5`, `/MANIFESTUAC:NO` and the `mt.exe` re-embed step are no longer strictly required (keeping the post-link manifest validation check remains useful as a zero-cost safeguard).
+  - Once GitHub's Windows runner images ship LLVM `>= 21.1.5`, `/MANIFESTUAC:NO` is no longer required.
 
 ## 2. Dynamic MSVC `.ExtraFiles` discovery for FASTBuild distributed workers
 
