@@ -324,14 +324,32 @@ jobs:
         run: |
           set -euo pipefail
 
-          # Fetch CI repo scripts (~50 KB) via tarball instead of actions/checkout (~6s saved per node).
-          rm -rf _ci
-          mkdir -p _ci
-          if ! curl -fsSL "https://codeload.github.com/${GITHUB_REPOSITORY}/tar.gz/${GITHUB_SHA}" \
-            | /c/Windows/System32/tar.exe -xzf - --strip-components=1 -C _ci; then
-            curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" \
+          # Fetch CI repo scripts via tarball instead of actions/checkout.
+          CURL_TIMEOUT_OPTS=(--connect-timeout 15 --speed-time 30 --speed-limit 1024)
+          CI_FETCHED="false"
+          for attempt in 1 2 3; do
+            rm -rf _ci
+            mkdir -p _ci
+            if curl -fsSL "${CURL_TIMEOUT_OPTS[@]}" \
+              "https://codeload.github.com/${GITHUB_REPOSITORY}/tar.gz/${GITHUB_SHA}" \
+              | /c/Windows/System32/tar.exe -xzf - --strip-components=1 -C _ci; then
+              CI_FETCHED="true"
+              break
+            fi
+            rm -rf _ci
+            mkdir -p _ci
+            if curl -fsSL "${CURL_TIMEOUT_OPTS[@]}" \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
               "https://api.github.com/repos/${GITHUB_REPOSITORY}/tarball/${GITHUB_SHA}" \
-              | /c/Windows/System32/tar.exe -xzf - --strip-components=1 -C _ci
+              | /c/Windows/System32/tar.exe -xzf - --strip-components=1 -C _ci; then
+              CI_FETCHED="true"
+              break
+            fi
+            sleep 2
+          done
+          if [ "$CI_FETCHED" != "true" ]; then
+            echo "::error::Failed to fetch CI repository tarball"
+            exit 1
           fi
 
           if [ "$DIST_ENABLED" != "true" ]; then
@@ -389,7 +407,9 @@ jobs:
           mkdir -p "$FBUILD_DIR"
           mkdir -p "$(cygpath -u "$FASTBUILD_TEMP_PATH")"
 
-          curl -fsSL -o "${TEMP_POSIX}/fastbuild.zip" \
+          curl -fsSL --connect-timeout 15 --speed-time 30 --speed-limit 1024 \
+            --retry 3 --retry-delay 2 \
+            -o "${TEMP_POSIX}/fastbuild.zip" \
             "https://www.fastbuild.org/downloads/v${FASTBUILD_VERSION}/FASTBuild-Windows-x64-v${FASTBUILD_VERSION}.zip"
           7z x -y "${TEMP_POSIX}/fastbuild.zip" "-o$(cygpath -w "$FBUILD_DIR")" >/dev/null
 
@@ -520,6 +540,7 @@ jobs:
           restore-keys: |
             meta-win-qt${{ needs.prepare.outputs.qt_version }}-${{ needs.prepare.outputs.branch_slug }}-
             meta-win-qt${{ needs.prepare.outputs.qt_version }}-${{ needs.prepare.outputs.base_ref }}-
+            meta-win-qt${{ needs.prepare.outputs.qt_version }}-
 
       - name: Prepare workspace and tools
         if: steps.elect.outputs.role == 'coordinator'
@@ -569,21 +590,40 @@ jobs:
           ) | sha256sum | cut -c1-16)
 
           TAR_EXE="/c/Windows/System32/tar.exe"
+          CURL_TIMEOUT_OPTS=(--connect-timeout 15 --speed-time 30 --speed-limit 1024)
           download_tarball() {
             local repo="$1"
             local sha="$2"
             local dest_posix="$3"
             shift 3
-            mkdir -p "$dest_posix"
+            local attempt
             local dest_win
-            dest_win="$(cygpath -w "$dest_posix")"
-            if curl -fsSL "https://codeload.github.com/${repo}/tar.gz/${sha}" \
-              | "$TAR_EXE" -xzf - --strip-components=1 "$@" -C "$dest_win"; then
-              return 0
-            fi
-            curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" \
-              "https://api.github.com/repos/${repo}/tarball/${sha}" \
-              | "$TAR_EXE" -xzf - --strip-components=1 "$@" -C "$dest_win"
+            for attempt in 1 2 3; do
+              if [ "$dest_posix" != "." ]; then
+                rm -rf "$dest_posix"
+              fi
+              mkdir -p "$dest_posix"
+              dest_win="$(cygpath -w "$dest_posix")"
+              if curl -fsSL "${CURL_TIMEOUT_OPTS[@]}" \
+                "https://codeload.github.com/${repo}/tar.gz/${sha}" \
+                | "$TAR_EXE" -xzf - --strip-components=1 "$@" -C "$dest_win"; then
+                return 0
+              fi
+              if [ "$dest_posix" != "." ]; then
+                rm -rf "$dest_posix"
+                mkdir -p "$dest_posix"
+              fi
+              if curl -fsSL "${CURL_TIMEOUT_OPTS[@]}" \
+                -H "Authorization: Bearer ${GH_TOKEN}" \
+                "https://api.github.com/repos/${repo}/tarball/${sha}" \
+                | "$TAR_EXE" -xzf - --strip-components=1 "$@" -C "$dest_win"; then
+                return 0
+              fi
+              echo "::warning::Retrying tarball download for ${repo}@${sha} (attempt ${attempt}/3)"
+              sleep 2
+            done
+            echo "::error::Failed to download tarball for ${repo}@${sha}"
+            return 1
           }
 
           SUB_MUSE="/d/a/_sub_muse_${GITHUB_RUN_ID}_${RANDOM}"
@@ -653,7 +693,8 @@ jobs:
                 set -euo pipefail
                 rm -rf "${TOOLS_POSIX}/fastbuild"
                 mkdir -p "${TOOLS_POSIX}/fastbuild"
-                curl -fsSL -o "${TEMP_POSIX}/fastbuild.zip" \
+                curl -fsSL "${CURL_TIMEOUT_OPTS[@]}" --retry 3 --retry-delay 2 \
+                  -o "${TEMP_POSIX}/fastbuild.zip" \
                   "https://www.fastbuild.org/downloads/v${FASTBUILD_VERSION}/FASTBuild-Windows-x64-v${FASTBUILD_VERSION}.zip"
                 7z x -y "${TEMP_POSIX}/fastbuild.zip" "-o$(cygpath -w "${TOOLS_POSIX}/fastbuild")" >/dev/null
               ) &
@@ -661,28 +702,35 @@ jobs:
             fi
 
             PID_PA=""
-            if [ ! -f "$LAUNCHER_EXE" ]; then
+            if [ "$IS_PRIMARY" = "true" ] && [ ! -f "$LAUNCHER_EXE" ]; then
               echo "Downloading PortableApps.com Launcher..."
               (
                 set -euo pipefail
                 rm -rf "${TOOLS_POSIX}/portableappslauncher"
                 mkdir -p "${TOOLS_POSIX}/portableappslauncher"
-                curl -fsSL -o "${TEMP_POSIX}/portableappslauncher.zip" \
+                curl -fsSL "${CURL_TIMEOUT_OPTS[@]}" --retry 3 --retry-delay 2 \
+                  -o "${TEMP_POSIX}/portableappslauncher.zip" \
                   "https://s3.amazonaws.com/utils.musescore.org/portableappslauncher.zip"
                 7z x -y "${TEMP_POSIX}/portableappslauncher.zip" "-o$(cygpath -w "${TOOLS_POSIX}/portableappslauncher")" >/dev/null
               ) &
               PID_PA=$!
             fi
 
-            if [ -n "$PID_GO" ]; then wait "$PID_GO"; fi
-            if [ -n "$PID_FB" ]; then wait "$PID_FB"; fi
-            if [ -n "$PID_PA" ]; then wait "$PID_PA"; fi
+            if [ -n "$PID_GO" ]; then
+              wait "$PID_GO"
+            fi
+            if [ -n "$PID_FB" ]; then
+              wait "$PID_FB"
+            fi
+            if [ -n "$PID_PA" ]; then
+              wait "$PID_PA"
+            fi
 
             if [ -n "$PID_GO" ] || [ -n "$PID_FB" ] || [ -n "$PID_PA" ]; then
               printf '%s\n' "$TOOLS_HASH" > "${TOOLS_POSIX}/tools.hash"
               echo "true" > "$TOOLS_FLAG"
             else
-              echo "Reused cached Go helpers, FASTBuild, and PortableApps launcher (${TOOLS_HASH})."
+              echo "Reused cached tools (${TOOLS_HASH})."
             fi
 
             cp "${TOOLS_POSIX}/bin/qmlcachegen-cache.exe" "${RUNNER_TEMP}/qmlcachegen-cache.exe"
