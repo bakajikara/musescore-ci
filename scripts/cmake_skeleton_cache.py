@@ -54,7 +54,10 @@ PATCHABLE_EXTS = {
 
 def _is_config_file(rel_posix: str, filename: str) -> bool:
     low = filename.lower()
+    rel_low = rel_posix.lower()
     if low == "cmakelists.txt":
+        return True
+    if rel_low in ("ninja_build.sh", "buildscripts/ci/windows/build.bat"):
         return True
     for suffix in CONFIG_SUFFIXES:
         if low.endswith(suffix):

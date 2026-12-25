@@ -83,6 +83,7 @@ env:
   CMAKE_SKELETON_DIR: D:\a\.meta-cache\cmake-skeleton
   TOOLS_CACHE_DIR: D:\a\.meta-cache\tools
   FBUILD_CACHE_DIR: D:\a\.fbuild-cache
+  FBUILD_DELTA_DIR: D:\a\.fbuild-delta
   FASTBUILD_TEMP_PATH: D:\a\.fbtmp
   FASTBUILD_VERSION: "1.21"
   FASTBUILD_PORT: "31264"
@@ -94,12 +95,12 @@ jobs:
     outputs:
       should_build: ${{ steps.resolve.outputs.should_build }}
       is_warmup: ${{ steps.resolve.outputs.is_warmup }}
+      is_base_branch: ${{ steps.resolve.outputs.is_base_branch }}
       repository: ${{ steps.resolve.outputs.repository }}
       ref: ${{ steps.resolve.outputs.ref }}
       commit_sha: ${{ steps.resolve.outputs.commit_sha }}
       short_sha: ${{ steps.resolve.outputs.short_sha }}
-      muse_sha: ${{ steps.resolve.outputs.muse_sha }}
-      muse_deps_sha: ${{ steps.resolve.outputs.muse_deps_sha }}
+      submodules: ${{ steps.resolve.outputs.submodules }}
       branch_slug: ${{ steps.resolve.outputs.branch_slug }}
       base_ref: ${{ steps.resolve.outputs.base_ref }}
       build_number: ${{ steps.resolve.outputs.build_number }}
@@ -155,20 +156,94 @@ jobs:
             BRANCH_SLUG="ref"
           fi
 
-          # Fetch build_windows.yml and submodule tree SHAs in parallel.
+          # Fetch build_windows.yml, top-level tree, and .gitmodules in parallel.
           WF_TMP=$(mktemp)
           TREE_TMP=$(mktemp)
+          GITMOD_TMP=$(mktemp)
           gh api "repos/${TARGET_REPO}/contents/.github/workflows/build_windows.yml?ref=${COMMIT_SHA}" --jq '.content' | base64 -d > "$WF_TMP" &
           PID_WF=$!
           gh api "repos/${TARGET_REPO}/git/trees/${COMMIT_SHA}" > "$TREE_TMP" &
           PID_TREE=$!
+          (gh api "repos/${TARGET_REPO}/contents/.gitmodules?ref=${COMMIT_SHA}" --jq '.content' | base64 -d > "$GITMOD_TMP" 2>/dev/null || true) &
+          PID_GM=$!
           wait "$PID_WF"
           wait "$PID_TREE"
+          wait "$PID_GM"
 
           WORKFLOW_TEXT=$(cat "$WF_TMP")
-          MUSE_SHA=$(jq -r '.tree[] | select(.path == "muse" and .type == "commit") | .sha' "$TREE_TMP" | head -n1 || true)
-          MUSE_DEPS_SHA=$(jq -r '.tree[] | select(.path == "muse_deps" and .type == "commit") | .sha' "$TREE_TMP" | head -n1 || true)
-          rm -f "$WF_TMP" "$TREE_TMP"
+          SUBMODULES_JSON=$(python3 - "$TARGET_REPO" "$COMMIT_SHA" "$TREE_TMP" "$GITMOD_TMP" <<'PY'
+          import configparser
+          import json
+          import re
+          import subprocess
+          import sys
+
+          target_repo, commit_sha, tree_path, gitmod_path = sys.argv[1:5]
+          target_owner = target_repo.split("/", 1)[0]
+
+          with open(tree_path, "r", encoding="utf-8") as fh:
+              tree_data = json.load(fh)
+          top_commits = {
+              entry["path"]: entry["sha"]
+              for entry in (tree_data.get("tree") or [])
+              if entry.get("type") == "commit" and entry.get("path") and entry.get("sha")
+          }
+
+          def parse_github_repo(url: str) -> str:
+              cleaned = url.strip()
+              if cleaned.endswith(".git"):
+                  cleaned = cleaned[:-4]
+              m = re.match(r"^(?:https?://github\.com/|git@github\.com:)([^/]+/[^/]+)$", cleaned)
+              if m:
+                  return m.group(1)
+              if cleaned.startswith("../"):
+                  repo_name = cleaned.split("/")[-1]
+                  if repo_name:
+                      return f"{target_owner}/{repo_name}"
+              return ""
+
+          submodules: list[dict[str, str]] = []
+          with open(gitmod_path, "r", encoding="utf-8") as fh:
+              raw_gitmod = fh.read()
+
+          if raw_gitmod.strip():
+              cfg = configparser.RawConfigParser()
+              cfg.read_string(raw_gitmod)
+              for section in cfg.sections():
+                  path = cfg.get(section, "path", fallback="").strip().strip("/")
+                  url = cfg.get(section, "url", fallback="").strip()
+                  if not path or path == "dev-docs" or path.startswith("..") or path == ".":
+                      continue
+                  repo = parse_github_repo(url)
+                  if not repo:
+                      continue
+                  sha = top_commits.get(path, "")
+                  if not sha:
+                      res = subprocess.run(
+                          ["gh", "api", f"repos/{target_repo}/contents/{path}?ref={commit_sha}", "--jq", ".sha"],
+                          capture_output=True,
+                          text=True,
+                      )
+                      if res.returncode == 0:
+                          sha = res.stdout.strip()
+                  if sha:
+                      submodules.append({"path": path, "repo": repo, "sha": sha})
+
+          if not submodules:
+              # Fallback for older commits without parseable .gitmodules entries.
+              fallback_map = {
+                  "muse": "musescore/muse_framework",
+                  "muse_deps": "musescore/muse_deps",
+              }
+              for path, repo in fallback_map.items():
+                  sha = top_commits.get(path, "")
+                  if sha:
+                      submodules.append({"path": path, "repo": repo, "sha": sha})
+
+          print(json.dumps(submodules, separators=(",", ":")))
+          PY
+          )
+          rm -f "$WF_TMP" "$TREE_TMP" "$GITMOD_TMP"
 
           if [ -n "$INPUT_QT_VERSION" ]; then
             QT_VERSION="$INPUT_QT_VERSION"
@@ -211,6 +286,11 @@ jobs:
             BASE_REF="4.7"
           else
             BASE_REF="main"
+          fi
+
+          IS_BASE_BRANCH="false"
+          if [ "$IS_WARMUP" = "true" ] || [ "$BRANCH_SLUG" = "$BASE_REF" ]; then
+            IS_BASE_BRANCH="true"
           fi
 
           SHOULD_BUILD="true"
@@ -268,12 +348,12 @@ jobs:
           {
             echo "should_build=${SHOULD_BUILD}"
             echo "is_warmup=${IS_WARMUP}"
+            echo "is_base_branch=${IS_BASE_BRANCH}"
             echo "repository=${TARGET_REPO}"
             echo "ref=${TARGET_REF}"
             echo "commit_sha=${COMMIT_SHA}"
             echo "short_sha=${SHORT_SHA}"
-            echo "muse_sha=${MUSE_SHA}"
-            echo "muse_deps_sha=${MUSE_DEPS_SHA}"
+            echo "submodules=${SUBMODULES_JSON}"
             echo "branch_slug=${BRANCH_SLUG}"
             echo "base_ref=${BASE_REF}"
             echo "build_number=${BUILD_NUMBER}"
@@ -287,7 +367,7 @@ jobs:
             echo "node_matrix=${NODE_MATRIX}"
           } >> "$GITHUB_OUTPUT"
 
-          echo "Target: ${TARGET_REPO}@${TARGET_REF} (${SHORT_SHA}, muse=${MUSE_SHA:0:8}, muse_deps=${MUSE_DEPS_SHA:0:8}), Qt ${QT_VERSION}, base_ref=${BASE_REF}, should_build=${SHOULD_BUILD}"
+          echo "Target: ${TARGET_REPO}@${TARGET_REF} (${SHORT_SHA}, is_base=${IS_BASE_BRANCH}, submodules=${SUBMODULES_JSON}), Qt ${QT_VERSION}, base_ref=${BASE_REF}, should_build=${SHOULD_BUILD}"
           echo "Cluster: dist=${DIST_ENABLED}, total_nodes=${TOTAL_NODES}, coordinators=${COORDINATOR_COUNT}, workers=${WORKER_COUNT}, tailscale_secrets=${HAS_TAILSCALE}"
 
   node:
@@ -519,16 +599,26 @@ jobs:
           path: ${{ env.QT_BASE_DIR }}
           key: qt-win-x64-${{ needs.prepare.outputs.qt_version }}-${{ needs.prepare.outputs.qt_modules_hash }}
 
-      - name: Restore FASTBuild cache
+      - name: Restore FASTBuild base cache
         id: restore-fbuild
         if: steps.elect.outputs.role == 'coordinator' && inputs.clean_cache != true && inputs.skip_fbuild_cache != true
         uses: actions/cache/restore@v6
         with:
           path: ${{ env.FBUILD_CACHE_DIR }}
-          key: fbuild-win-qt${{ needs.prepare.outputs.qt_version }}-std-${{ needs.prepare.outputs.branch_slug }}-${{ needs.prepare.outputs.short_sha }}-
+          key: fbuild-win-qt${{ needs.prepare.outputs.qt_version }}-std-${{ needs.prepare.outputs.is_base_branch == 'true' && needs.prepare.outputs.branch_slug || needs.prepare.outputs.base_ref }}-${{ needs.prepare.outputs.short_sha }}-
           restore-keys: |
-            fbuild-win-qt${{ needs.prepare.outputs.qt_version }}-std-${{ needs.prepare.outputs.branch_slug }}-
-            fbuild-win-qt${{ needs.prepare.outputs.qt_version }}-std-${{ needs.prepare.outputs.base_ref }}-
+            fbuild-win-qt${{ needs.prepare.outputs.qt_version }}-std-${{ needs.prepare.outputs.is_base_branch == 'true' && needs.prepare.outputs.branch_slug || needs.prepare.outputs.base_ref }}-
+            fbuild-win-qt${{ needs.prepare.outputs.qt_version }}-std-
+
+      - name: Restore FASTBuild branch delta cache
+        id: restore-fbuild-delta
+        if: steps.elect.outputs.role == 'coordinator' && needs.prepare.outputs.is_base_branch != 'true' && inputs.clean_cache != true && inputs.skip_fbuild_cache != true
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.FBUILD_DELTA_DIR }}
+          key: fbuild-win-qt${{ needs.prepare.outputs.qt_version }}-delta-${{ needs.prepare.outputs.branch_slug }}-${{ needs.prepare.outputs.short_sha }}-
+          restore-keys: |
+            fbuild-win-qt${{ needs.prepare.outputs.qt_version }}-delta-${{ needs.prepare.outputs.branch_slug }}-
 
       - name: Restore meta cache (qmlcache, autogen, tools)
         id: restore-meta
@@ -548,9 +638,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TARGET_REPO: ${{ needs.prepare.outputs.repository }}
+          TARGET_REF: ${{ needs.prepare.outputs.ref }}
           COMMIT_SHA: ${{ needs.prepare.outputs.commit_sha }}
-          MUSE_SHA: ${{ needs.prepare.outputs.muse_sha }}
-          MUSE_DEPS_SHA: ${{ needs.prepare.outputs.muse_deps_sha }}
+          SUBMODULES_JSON: ${{ needs.prepare.outputs.submodules }}
+          IS_BASE_BRANCH: ${{ needs.prepare.outputs.is_base_branch }}
           BUILD_NUMBER: ${{ needs.prepare.outputs.build_number }}
           BRANCH_SLUG: ${{ needs.prepare.outputs.branch_slug }}
           SHORT_SHA: ${{ needs.prepare.outputs.short_sha }}
@@ -581,6 +672,22 @@ jobs:
           cp ./_ci/scripts/resolve_msvc_extra_files.py "${RUNNER_TEMP}/resolve_msvc_extra_files.py"
           cp ./_ci/scripts/shard_sync.py "${RUNNER_TEMP}/shard_sync.py"
           cp ./_ci/scripts/cmake_skeleton_cache.py "${RUNNER_TEMP}/cmake_skeleton_cache.py"
+          cp ./_ci/scripts/upstream_cmake_configure.py "${RUNNER_TEMP}/upstream_cmake_configure.py"
+          cp ./_ci/scripts/fbuild_delta_cache.py "${RUNNER_TEMP}/fbuild_delta_cache.py"
+
+          # Snapshot pure base FASTBuild files before overlaying any branch delta cache.
+          if [ "$IS_BASE_BRANCH" != "true" ]; then
+            if [ "$IS_PRIMARY" = "true" ]; then
+              python3 "${RUNNER_TEMP}/fbuild_delta_cache.py" \
+                --mode snapshot-base \
+                --cache-dir "$FBUILD_CACHE_DIR" \
+                --snapshot "${RUNNER_TEMP}/fbuild-base-files.json"
+            fi
+            python3 "${RUNNER_TEMP}/fbuild_delta_cache.py" \
+              --mode overlay \
+              --delta-dir "$FBUILD_DELTA_DIR" \
+              --cache-dir "$FBUILD_CACHE_DIR"
+          fi
 
           TOOLS_HASH=$((
             find _ci/cmd -type f | LC_ALL=C sort | xargs sha256sum
@@ -626,26 +733,27 @@ jobs:
             return 1
           }
 
-          SUB_MUSE="/d/a/_sub_muse_${GITHUB_RUN_ID}_${RANDOM}"
-          SUB_DEPS="/d/a/_sub_deps_${GITHUB_RUN_ID}_${RANDOM}"
-          rm -rf "$SUB_MUSE" "$SUB_DEPS"
-
-          # 1) Download MuseScore + muse + muse_deps tarballs concurrently (skipping dev-docs).
+          # 1) Download MuseScore and all non-doc submodules concurrently.
           download_tarball "$TARGET_REPO" "$COMMIT_SHA" "." \
             "--exclude=*/dev-docs/*" &
           PID_MS=$!
 
-          PID_MUSE=""
-          if [ -n "$MUSE_SHA" ]; then
-            download_tarball "musescore/muse_framework" "$MUSE_SHA" "$SUB_MUSE" &
-            PID_MUSE=$!
-          fi
-
-          PID_DEPS=""
-          if [ -n "$MUSE_DEPS_SHA" ]; then
-            download_tarball "musescore/muse_deps" "$MUSE_DEPS_SHA" "$SUB_DEPS" &
-            PID_DEPS=$!
-          fi
+          SUB_PIDS=()
+          SUB_TMPS=()
+          SUB_PATHS=()
+          SUB_IDX=0
+          while IFS=$'\t' read -r sub_path sub_repo sub_sha; do
+            if [ -z "$sub_path" ] || [ -z "$sub_repo" ] || [ -z "$sub_sha" ]; then
+              continue
+            fi
+            sub_tmp="/d/a/_sub_${SUB_IDX}_${GITHUB_RUN_ID}_${RANDOM}"
+            rm -rf "$sub_tmp"
+            download_tarball "$sub_repo" "$sub_sha" "$sub_tmp" &
+            SUB_PIDS+=("$!")
+            SUB_TMPS+=("$sub_tmp")
+            SUB_PATHS+=("$sub_path")
+            SUB_IDX=$((SUB_IDX + 1))
+          done < <(printf '%s' "${SUBMODULES_JSON:-[]}" | jq -r '.[] | "\(.path)\t\(.repo)\t\(.sha)"' | tr -d '\r')
 
           # 1b) Speculatively extract cached CMake skeleton.tar into build.release while tarballs download.
           PID_SKEL=""
@@ -828,16 +936,14 @@ jobs:
 
           # Wait for all parallel download/build/discovery tasks.
           wait "$PID_MS"
-          if [ -n "$PID_MUSE" ]; then
-            wait "$PID_MUSE"
-            rm -rf muse
-            mv "$SUB_MUSE" muse
-          fi
-          if [ -n "$PID_DEPS" ]; then
-            wait "$PID_DEPS"
-            rm -rf muse_deps
-            mv "$SUB_DEPS" muse_deps
-          fi
+          for idx in "${!SUB_PIDS[@]}"; do
+            wait "${SUB_PIDS[$idx]}"
+            sub_path="${SUB_PATHS[$idx]}"
+            sub_tmp="${SUB_TMPS[$idx]}"
+            rm -rf "$sub_path"
+            mkdir -p "$(dirname "$sub_path")"
+            mv "$sub_tmp" "$sub_path"
+          done
           wait "$PID_TOOLS"
           if [ -n "$PID_SKEL" ]; then
             wait "$PID_SKEL" || true
@@ -949,6 +1055,7 @@ jobs:
           SHARD_WEIGHTS: ${{ steps.elect.outputs.shard_weights }}
           PRIMARY_IP: ${{ steps.elect.outputs.primary_ip }}
           SECONDARY_JOB_NAMES: ${{ steps.elect.outputs.secondary_job_names }}
+          TARGET_REF: ${{ needs.prepare.outputs.ref }}
           QT_VERSION: ${{ needs.prepare.outputs.qt_version }}
           QT_MODULES_HASH: ${{ needs.prepare.outputs.qt_modules_hash }}
         run: |
@@ -977,8 +1084,6 @@ jobs:
           )
 
           :AFTER_VCVARS
-          SET LLD_LINK_ARG=
-          IF DEFINED LLD_LINK_PATH SET LLD_LINK_ARG="-DCMAKE_LINKER=%LLD_LINK_PATH%"
           ECHO VS_INSTALL_DIR: %VS_INSTALL_DIR% (vcvars_cache=%VCVARS_HIT%)
           IF DEFINED LLD_LINK_PATH ECHO Linker: lld-link %LLD_LINK_PATH%
           IF NOT DEFINED LLD_LINK_PATH ECHO Linker: MSVC link.exe
@@ -1016,41 +1121,15 @@ jobs:
 
           IF "%CMAKE_CACHE_HIT%"=="true" GOTO AFTER_CMAKE
 
-          IF NOT EXIST build.release mkdir build.release
-          cd build.release
+          python3 "%RUNNER_TEMP%\upstream_cmake_configure.py" ^
+            --mode configure ^
+            --repo-dir . ^
+            --build-number "%BUILD_NUMBER%" ^
+            --revision "%MUSESCORE_REVISION%" ^
+            --target-ref "%TARGET_REF%" ^
+            --cache-path "D:/a/.fbuild-cache" ^
+            --linker "%LLD_LINK_PATH%" || exit /b 1
 
-          REM Define CMAKE_UNITY_BUILD=OFF so the FASTBuild generator enables per-target UNITY_BUILD ON modules while keeping third-party targets non-unity.
-          cmake .. -G FASTBuild ^
-            -DCMAKE_BUILD_TYPE=RelWithDebInfo ^
-            -DCMAKE_INSTALL_PREFIX=../build.install/App/MuseScore ^
-            -DMUSESCORE_BUILD_CONFIGURATION=app-portable ^
-            -DMUSE_APP_BUILD_MODE=dev ^
-            -DCMAKE_BUILD_NUMBER=%BUILD_NUMBER% ^
-            -DMUSESCORE_REVISION=%MUSESCORE_REVISION% ^
-            -DMUE_RUN_LRELEASE=ON ^
-            -DMUE_RUN_WINDEPLOYQT=ON ^
-            -DMUSE_MODULE_UPDATE=ON ^
-            -DMUE_DOWNLOAD_SOUNDFONT=ON ^
-            -DMUSE_ENABLE_UNIT_TESTS=OFF ^
-            -DMUSE_ENABLE_UNIT_TESTS_CODE_COVERAGE=OFF ^
-            -DMUSE_MODULE_DIAGNOSTICS_CRASHPAD_CLIENT=OFF ^
-            -DMUSE_MODULE_DIAGNOSTICS_CRASHREPORT_URL= ^
-            -DMUSE_MODULE_GLOBAL_LOGGER_DEBUGLEVEL=OFF ^
-            -DMUSE_MODULE_VST=ON ^
-            -DMUSE_MODULE_NETWORK_WEBSOCKET=ON ^
-            -DMUSE_MODULE_AUDIO_PIPEWIRE=OFF ^
-            -DCMAKE_SKIP_RPATH=OFF ^
-            -DCMAKE_UNITY_BUILD=OFF ^
-            -DMUSE_COMPILE_USE_UNITY=ON ^
-            -DMUSE_COMPILE_USE_PCH=OFF ^
-            -DMUSE_COMPILE_USE_COMPILER_CACHE=OFF ^
-            -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT= ^
-            %LLD_LINK_ARG% ^
-            -DCMAKE_FASTBUILD_CACHE_PATH=D:/a/.fbuild-cache ^
-            -DCMAKE_FASTBUILD_USE_LIGHTCACHE=OFF ^
-            -DCMAKE_FASTBUILD_DISABLE_OUTPUT_PRECHECK_EXEC=ON || exit /b 1
-
-          cd ..
           IF "%IS_PRIMARY%"=="true" (
             python3 "%RUNNER_TEMP%\cmake_skeleton_cache.py" ^
               --mode save ^
@@ -1251,16 +1330,15 @@ jobs:
         shell: bash
         env:
           IS_WARMUP: ${{ needs.prepare.outputs.is_warmup }}
+          IS_BASE_BRANCH: ${{ needs.prepare.outputs.is_base_branch }}
           QT_VERSION: ${{ needs.prepare.outputs.qt_version }}
           BRANCH_SLUG: ${{ needs.prepare.outputs.branch_slug }}
           SHORT_SHA: ${{ needs.prepare.outputs.short_sha }}
           RESTORED_FBUILD: ${{ steps.restore-fbuild.outputs.cache-matched-key }}
+          RESTORED_FBUILD_DELTA: ${{ steps.restore-fbuild-delta.outputs.cache-matched-key }}
           RESTORED_META: ${{ steps.restore-meta.outputs.cache-matched-key }}
         run: |
           set -euo pipefail
-          if [ -f "build.release/fbuild.bff" ]; then
-            FBuild.exe -config build.release/fbuild.bff -cachetrim 512 || true
-          fi
           "${RUNNER_TEMP}/qmlcachegen-cache.exe" --qmlcachegen-cache-prune --max-mb 256 || true
           "${RUNNER_TEMP}/autogen-cache.exe" --autogen-cache-prune --max-mb 256 || true
 
@@ -1270,14 +1348,62 @@ jobs:
           echo "$AUTOGEN_STATS"
 
           FBUILD_POSIX="$(cygpath -u "$FBUILD_CACHE_DIR")"
+          FBUILD_DELTA_POSIX="$(cygpath -u "$FBUILD_DELTA_DIR")"
           META_POSIX="$(cygpath -u "$META_CACHE_DIR")"
           QMLCACHE_POSIX="$(cygpath -u "$QMLCACHE_DIR")"
           AUTOGEN_POSIX="$(cygpath -u "$AUTOGEN_CACHE_DIR")"
           LRELEASE_POSIX="$(cygpath -u "$LRELEASE_CACHE_DIR")"
           SKELETON_POSIX="$(cygpath -u "$CMAKE_SKELETON_DIR")"
+
+          # Measure newly created FASTBuild objects before any cache trimming.
+          FBUILD_COUNT_PRE_TRIM=$(find "$FBUILD_POSIX" -type f 2>/dev/null | wc -l | tr -d ' ')
+          FBUILD_BEFORE="${FBUILD_COUNT_BEFORE:-0}"
+          FBUILD_DELTA=$((FBUILD_COUNT_PRE_TRIM - FBUILD_BEFORE))
+
+          SAVE_FBUILD="false"
+          SAVE_FBUILD_DELTA="false"
+          DELTA_FILES="0"
+          DELTA_SIZE="0"
+
+          if [ "$IS_BASE_BRANCH" = "true" ]; then
+            if [ -f "build.release/fbuild.bff" ]; then
+              FBuild.exe -config build.release/fbuild.bff -cachetrim 512 || true
+            fi
+            FBUILD_COUNT=$(find "$FBUILD_POSIX" -type f 2>/dev/null | wc -l | tr -d ' ')
+            if [ "$FBUILD_COUNT" -gt 0 ]; then
+              if [ "$IS_WARMUP" = "true" ] || [ -z "$RESTORED_FBUILD" ] || [ "$FBUILD_DELTA" -gt 2 ]; then
+                SAVE_FBUILD="true"
+              fi
+            fi
+          else
+            FBUILD_COUNT="$FBUILD_COUNT_PRE_TRIM"
+            if [ "$FBUILD_COUNT" -gt 0 ]; then
+              if [ -z "$RESTORED_FBUILD" ] || [ "$FBUILD_DELTA" -gt 2 ]; then
+                DELTA_MAX_MB="256"
+                if [ -z "$RESTORED_FBUILD" ]; then
+                  DELTA_MAX_MB="512"
+                fi
+                DELTA_OUT=$(python3 "${RUNNER_TEMP}/fbuild_delta_cache.py" \
+                  --mode extract \
+                  --cache-dir "$FBUILD_CACHE_DIR" \
+                  --snapshot "${RUNNER_TEMP}/fbuild-base-files.json" \
+                  --delta-dir "$FBUILD_DELTA_DIR" \
+                  --max-mb "$DELTA_MAX_MB" | tr -d '\r')
+                echo "$DELTA_OUT"
+                DELTA_FILES=$(printf '%s\n' "$DELTA_OUT" | sed -nE 's/^DELTA_FILES=([0-9]+).*/\1/p' | tail -n 1)
+                if [ -z "$DELTA_FILES" ]; then
+                  DELTA_FILES="0"
+                fi
+                if [ "$DELTA_FILES" -gt 0 ]; then
+                  SAVE_FBUILD_DELTA="true"
+                  DELTA_SIZE=$(du -sh "$FBUILD_DELTA_POSIX" 2>/dev/null | awk '{print $1}' || echo "0")
+                fi
+              fi
+            fi
+          fi
+
           FBUILD_SIZE=$(du -sh "$FBUILD_POSIX" 2>/dev/null | awk '{print $1}' || echo "0")
           META_SIZE=$(du -sh "$META_POSIX" 2>/dev/null | awk '{print $1}' || echo "0")
-          FBUILD_COUNT=$(find "$FBUILD_POSIX" -type f 2>/dev/null | wc -l | tr -d ' ')
           QMLCACHE_FILES=$(find "$QMLCACHE_POSIX" -name "*.meta.json" -type f 2>/dev/null | wc -l | tr -d ' ')
           AUTOGEN_FILES=$(find "$AUTOGEN_POSIX" -name "*.meta.json" -type f 2>/dev/null | wc -l | tr -d ' ')
           LRELEASE_FILES=$(find "$LRELEASE_POSIX" -name "*.qm" -type f 2>/dev/null | wc -l | tr -d ' ')
@@ -1285,17 +1411,7 @@ jobs:
           if [ -f "${SKELETON_POSIX}/skeleton.tar" ]; then
             SKELETON_PRESENT="true"
           fi
-          FBUILD_BEFORE="${FBUILD_COUNT_BEFORE:-0}"
-          FBUILD_DELTA=$((FBUILD_COUNT - FBUILD_BEFORE))
-          echo "FASTBuild cache: ${FBUILD_COUNT} files (${FBUILD_SIZE}, delta=${FBUILD_DELTA})"
-
-          EXACT_FBUILD_PREFIX="fbuild-win-qt${QT_VERSION}-std-${BRANCH_SLUG}-${SHORT_SHA}-"
-          SAVE_FBUILD="false"
-          if [ "$FBUILD_COUNT" -gt 0 ]; then
-            if [ "$IS_WARMUP" = "true" ] || [[ "$RESTORED_FBUILD" != "${EXACT_FBUILD_PREFIX}"* ]] || [ "$FBUILD_DELTA" -gt 2 ]; then
-              SAVE_FBUILD="true"
-            fi
-          fi
+          echo "FASTBuild cache: ${FBUILD_COUNT} files (${FBUILD_SIZE}, new=${FBUILD_DELTA}, is_base=${IS_BASE_BRANCH}, branch_delta=${DELTA_FILES} files/${DELTA_SIZE})"
 
           QML_MISSES=$(printf '%s' "$QML_STATS" | sed -nE 's/.*, ([0-9]+) misses.*/\1/p')
           if [ -z "$QML_MISSES" ]; then
@@ -1329,14 +1445,17 @@ jobs:
             fi
           fi
 
-          echo "Cache save decisions: save_fbuild=${SAVE_FBUILD}, save_meta=${SAVE_META} (qml_misses=${QML_MISSES}, autogen_misses=${AUTOGEN_MISSES}, tools_updated=${TOOLS_UPDATED:-false}, skeleton_updated=${CMAKE_SKELETON_UPDATED}, vcvars_updated=${VCVARS_UPDATED}, lrelease_saved=${LRELEASE_SAVED})"
+          echo "Cache save decisions: save_fbuild=${SAVE_FBUILD}, save_fbuild_delta=${SAVE_FBUILD_DELTA}, save_meta=${SAVE_META} (qml_misses=${QML_MISSES}, autogen_misses=${AUTOGEN_MISSES}, tools_updated=${TOOLS_UPDATED:-false}, skeleton_updated=${CMAKE_SKELETON_UPDATED}, vcvars_updated=${VCVARS_UPDATED}, lrelease_saved=${LRELEASE_SAVED})"
 
           {
             echo "### Build Summary"
             echo "- Target: \`${{ needs.prepare.outputs.repository }}@${{ needs.prepare.outputs.ref }}\` (\`${{ needs.prepare.outputs.short_sha }}\`)"
             echo "- Cluster: \`${{ needs.prepare.outputs.total_nodes }}\` nodes (distributed: \`${{ needs.prepare.outputs.dist_enabled }}\`, coordinators: \`${{ steps.elect.outputs.shard_count }}\`, primary: \`${{ steps.elect.outputs.primary_job_name }}\`)"
             echo "- Qt: \`${{ needs.prepare.outputs.qt_version }}\` (cache hit: \`${{ steps.restore-qt.outputs.cache-hit || 'false' }}\`)"
-            echo "- FASTBuild cache: restored \`${RESTORED_FBUILD:-none}\`, total \`${FBUILD_COUNT}\` files (\`${FBUILD_SIZE}\`, delta \`${FBUILD_DELTA}\`, save: \`${SAVE_FBUILD}\`)"
+            echo "- FASTBuild base cache: restored \`${RESTORED_FBUILD:-none}\`, total \`${FBUILD_COUNT}\` files (\`${FBUILD_SIZE}\`, new \`${FBUILD_DELTA}\`, save full: \`${SAVE_FBUILD}\`)"
+            if [ "$IS_BASE_BRANCH" != "true" ]; then
+              echo "- FASTBuild branch delta: restored \`${RESTORED_FBUILD_DELTA:-none}\`, extracted \`${DELTA_FILES}\` files (\`${DELTA_SIZE}\`, save delta: \`${SAVE_FBUILD_DELTA}\`)"
+            fi
             echo "- Meta cache (${META_SIZE}): restored \`${RESTORED_META:-none}\`, save: \`${SAVE_META}\`"
             echo "  - ${QML_STATS}"
             echo "  - ${AUTOGEN_STATS}"
@@ -1347,6 +1466,7 @@ jobs:
           {
             echo "TS=$(date -u +"%Y%m%d-%H%M%S")"
             echo "save_fbuild=${SAVE_FBUILD}"
+            echo "save_fbuild_delta=${SAVE_FBUILD_DELTA}"
             echo "save_meta=${SAVE_META}"
           } >> "$GITHUB_OUTPUT"
 
@@ -1357,6 +1477,13 @@ jobs:
           path: ${{ env.FBUILD_CACHE_DIR }}
           key: fbuild-win-qt${{ needs.prepare.outputs.qt_version }}-std-${{ needs.prepare.outputs.branch_slug }}-${{ needs.prepare.outputs.short_sha }}-${{ steps.prepare-save.outputs.TS }}
 
+      - name: Save FASTBuild branch delta cache
+        if: always() && steps.elect.outputs.is_primary == 'true' && steps.prepare-save.outputs.save_fbuild_delta == 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.FBUILD_DELTA_DIR }}
+          key: fbuild-win-qt${{ needs.prepare.outputs.qt_version }}-delta-${{ needs.prepare.outputs.branch_slug }}-${{ needs.prepare.outputs.short_sha }}-${{ steps.prepare-save.outputs.TS }}
+
       - name: Save meta cache (qmlcache, autogen, lrelease, skeleton, tools)
         if: always() && steps.elect.outputs.is_primary == 'true' && steps.prepare-save.outputs.save_meta == 'true'
         uses: actions/cache/save@v6
@@ -1365,7 +1492,7 @@ jobs:
           key: meta-win-qt${{ needs.prepare.outputs.qt_version }}-${{ needs.prepare.outputs.branch_slug }}-${{ needs.prepare.outputs.short_sha }}-${{ steps.prepare-save.outputs.TS }}
 
       - name: Clean up superseded caches
-        if: always() && steps.elect.outputs.is_primary == 'true' && (steps.prepare-save.outputs.save_fbuild == 'true' || steps.prepare-save.outputs.save_meta == 'true')
+        if: always() && steps.elect.outputs.is_primary == 'true' && (steps.prepare-save.outputs.save_fbuild == 'true' || steps.prepare-save.outputs.save_fbuild_delta == 'true' || steps.prepare-save.outputs.save_meta == 'true')
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -1376,7 +1503,7 @@ jobs:
 
           # Keep only the newest entry per (cache_type, qt_version, branch_slug).
           DELETE_IDS=$(printf '%s' "$CACHES" | jq -r '
-            map(select(.key | test("^(fbuild-win-qt[^-]+-std|meta-win-qt[^-]+|qmlcache-win-qt[^-]+|autogen-win-qt[^-]+)-.+-[0-9a-f]{12}-[0-9]{8}-[0-9]{6}$")))
+            map(select(.key | test("^(fbuild-win-qt[^-]+-std|fbuild-win-qt[^-]+-delta|meta-win-qt[^-]+|qmlcache-win-qt[^-]+|autogen-win-qt[^-]+)-.+-[0-9a-f]{12}-[0-9]{8}-[0-9]{6}$")))
             | map(. + {
                 group: (.key | sub("-[0-9a-f]{12}-[0-9]{8}-[0-9]{6}$"; ""))
               })

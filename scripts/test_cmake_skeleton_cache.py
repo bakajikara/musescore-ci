@@ -50,6 +50,17 @@ class TestCMakeSkeletonCache(unittest.TestCase):
             h5 = cmake_skeleton_cache.compute_cmake_config_hash(tmp, ["qt=6.11.2"])
             self.assertEqual(h4, h5)
 
+            # Editing upstream buildscripts/ci/windows/build.bat or ninja_build.sh MUST invalidate the hash.
+            os.makedirs(os.path.join(tmp, "buildscripts", "ci", "windows"), exist_ok=True)
+            with open(os.path.join(tmp, "ninja_build.sh"), "w", encoding="utf-8") as fh:
+                fh.write("echo v1\n")
+            h6 = cmake_skeleton_cache.compute_cmake_config_hash(tmp, ["qt=6.11.2"])
+            self.assertNotEqual(h5, h6)
+            with open(os.path.join(tmp, "buildscripts", "ci", "windows", "build.bat"), "w", encoding="utf-8") as fh:
+                fh.write("SET FOO=1\n")
+            h7 = cmake_skeleton_cache.compute_cmake_config_hash(tmp, ["qt=6.11.2"])
+            self.assertNotEqual(h6, h7)
+
     def test_save_and_restore_patches_build_number_revision_and_install_extras(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             build1 = os.path.join(tmp, "build1")
