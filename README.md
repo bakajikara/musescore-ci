@@ -22,6 +22,8 @@ Windows x64 Portable (`devel`) build workflow for MuseScore, separated from the 
 - **Fast unpacked PortableApps upload**: Runs `PortableApps.comLauncherGenerator.exe` without `PortableApps.comInstaller.exe` (NSIS), then uploads `build.install` directly via `actions/upload-artifact` with `compression-level: 0`. Unzipping the downloaded archive gives a runnable `MuseScorePortable.exe` directly.
 - **Base + branch-delta cache saving and cleanup**: Base branches (`main`, `4.7`) maintain bounded full FASTBuild caches (`512 MiB`), while feature branches overlay and save only non-base delta objects (`256 MiB` LRU cap) via [`scripts/fbuild_delta_cache.py`](scripts/fbuild_delta_cache.py). Unchanged runs skip saving entirely, and superseded generations are cleaned up automatically.
 
+See [`docs/workarounds.md`](docs/workarounds.md) for external toolchain/upstream workarounds (such as the `lld-link` Windows SxS manifest fix and MSVC `.ExtraFiles` discovery) and their removal conditions.
+
 ## Usage
 
 Run **Windows Portable Build** from the Actions tab (or with `gh`):

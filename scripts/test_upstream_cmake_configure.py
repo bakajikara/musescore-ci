@@ -157,6 +157,21 @@ ninja install
         xml_out = ucc.validate_embedded_manifest_bytes(valid_manifest)
         self.assertIn('level="asInvoker"', xml_out)
 
+    def test_find_manifest_exe_pairs_across_subdirectories(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "src", "app"))
+            os.makedirs(os.path.join(tmp, "CMakeFiles", "CompilerId"))
+            exe_path = os.path.join(tmp, "MuseScore4.exe")
+            manifest_path = os.path.join(tmp, "src", "app", "MuseScore4.manifest")
+            with open(exe_path, "wb") as fh:
+                fh.write(b"MZ")
+            with open(manifest_path, "w", encoding="utf-8") as fh:
+                fh.write("<assembly/>")
+            with open(os.path.join(tmp, "CMakeFiles", "CompilerId", "a.exe"), "wb") as fh:
+                fh.write(b"MZ")
+            pairs = ucc.find_manifest_exe_pairs(tmp)
+            self.assertEqual(pairs, [(exe_path, manifest_path)])
+
 
 if __name__ == "__main__":
     unittest.main()

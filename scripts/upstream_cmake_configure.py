@@ -165,23 +165,45 @@ def validate_embedded_manifest_bytes(exe_bytes: bytes) -> str:
     return manifest_xml
 
 
-def cmd_fix_manifests(build_dir: str) -> int:
-    """Re-embed CMake-generated .exe.manifest files via Windows SDK mt.exe and validate them."""
+def find_manifest_exe_pairs(build_dir: str) -> list[tuple[str, str]]:
+    """Find (exe_path, manifest_path) pairs under build_dir matching <stem>.exe to <stem>[.exe].manifest."""
     root_dir = os.path.abspath(build_dir)
-    pairs: list[tuple[str, str]] = []
-    for dirpath, dirnames, filenames in os.walk(root_dir):
-        dirnames.sort()
-        for fname in sorted(filenames):
-            if not fname.lower().endswith(".exe.manifest"):
-                continue
-            manifest_path = os.path.join(dirpath, fname)
-            exe_path = manifest_path[: -len(".manifest")]
-            if os.path.isfile(exe_path):
-                pairs.append((exe_path, manifest_path))
+    exes_by_stem: dict[str, list[str]] = {}
+    manifests_by_stem: dict[str, list[str]] = {}
 
+    for dirpath, dirnames, filenames in os.walk(root_dir):
+        dirnames[:] = sorted(d for d in dirnames if d not in ("CMakeFiles", "_CPack_Packages"))
+        for fname in sorted(filenames):
+            low = fname.lower()
+            full = os.path.join(dirpath, fname)
+            if low.endswith(".exe"):
+                stem = low[:-4]
+                exes_by_stem.setdefault(stem, []).append(full)
+            elif low.endswith(".exe.manifest"):
+                stem = low[: -len(".exe.manifest")]
+                manifests_by_stem.setdefault(stem, []).append(full)
+            elif low.endswith(".manifest"):
+                stem = low[: -len(".manifest")]
+                manifests_by_stem.setdefault(stem, []).append(full)
+
+    pairs: list[tuple[str, str]] = []
+    for stem in sorted(manifests_by_stem):
+        exes = exes_by_stem.get(stem)
+        if not exes:
+            continue
+        manifest_path = manifests_by_stem[stem][0]
+        for exe_path in exes:
+            pairs.append((exe_path, manifest_path))
+    return pairs
+
+
+def cmd_fix_manifests(build_dir: str) -> int:
+    """Re-embed CMake-generated .manifest files via Windows SDK mt.exe and validate them."""
+    root_dir = os.path.abspath(build_dir)
+    pairs = find_manifest_exe_pairs(root_dir)
     if not pairs:
-        print(f"No paired .exe/.exe.manifest files found under {root_dir}.")
-        return 0
+        print(f"::error::No paired .exe/.manifest files found under {root_dir}", file=sys.stderr)
+        return 1
 
     mt_exe = shutil.which("mt.exe") or shutil.which("mt")
     if not mt_exe:
