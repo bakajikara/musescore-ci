@@ -107,6 +107,7 @@ jobs:
       qt_version: ${{ steps.resolve.outputs.qt_version }}
       qt_modules: ${{ steps.resolve.outputs.qt_modules }}
       qt_modules_hash: ${{ steps.resolve.outputs.qt_modules_hash }}
+      portableapps_launcher_url: ${{ steps.resolve.outputs.portableapps_launcher_url }}
       dist_enabled: ${{ steps.resolve.outputs.dist_enabled }}
       total_nodes: ${{ steps.resolve.outputs.total_nodes }}
       coordinator_count: ${{ steps.resolve.outputs.coordinator_count }}
@@ -156,21 +157,98 @@ jobs:
             BRANCH_SLUG="ref"
           fi
 
-          # Fetch build_windows.yml, top-level tree, and .gitmodules in parallel.
+          # Fetch build_windows.yml, top-level tree, .gitmodules, and setup.bat in parallel.
           WF_TMP=$(mktemp)
           TREE_TMP=$(mktemp)
           GITMOD_TMP=$(mktemp)
+          SETUP_TMP=$(mktemp)
           gh api "repos/${TARGET_REPO}/contents/.github/workflows/build_windows.yml?ref=${COMMIT_SHA}" --jq '.content' | base64 -d > "$WF_TMP" &
           PID_WF=$!
           gh api "repos/${TARGET_REPO}/git/trees/${COMMIT_SHA}" > "$TREE_TMP" &
           PID_TREE=$!
           (gh api "repos/${TARGET_REPO}/contents/.gitmodules?ref=${COMMIT_SHA}" --jq '.content' | base64 -d > "$GITMOD_TMP" 2>/dev/null || true) &
           PID_GM=$!
+          (gh api "repos/${TARGET_REPO}/contents/buildscripts/ci/windows/setup.bat?ref=${COMMIT_SHA}" --jq '.content' | base64 -d > "$SETUP_TMP" 2>/dev/null || true) &
+          PID_SETUP=$!
           wait "$PID_WF"
           wait "$PID_TREE"
           wait "$PID_GM"
+          wait "$PID_SETUP"
 
           WORKFLOW_TEXT=$(cat "$WF_TMP")
+          PORTABLEAPPS_LAUNCHER_URL=$(python3 - "$SETUP_TMP" <<'PY'
+          import re
+          import sys
+
+          default_url = "https://s3.amazonaws.com/utils.musescore.org/portableappslauncher.zip"
+          with open(sys.argv[1], "r", encoding="utf-8", errors="replace") as fh:
+              text = fh.read()
+          m = re.search(r"https?://[^\s\"']+portableappslauncher\.zip", text, re.IGNORECASE)
+          print(m.group(0) if m else default_url)
+          PY
+          )
+
+          # Detect new actions or choco packages added to upstream windows_portable job.
+          UPSTREAM_DRIFT=$(python3 - "$WF_TMP" <<'PY'
+          import re
+          import sys
+
+          known_uses = {
+              "actions/checkout",
+              "actions/cache/restore",
+              "actions/cache/save",
+              "jurplel/install-qt-action",
+              "actions/upload-artifact",
+          }
+          known_choco = {"ccache"}
+
+          with open(sys.argv[1], "r", encoding="utf-8", errors="replace") as fh:
+              lines = fh.readlines()
+
+          in_portable = False
+          portable_lines: list[str] = []
+          for line in lines:
+              if re.match(r"^  windows_portable:\s*$", line):
+                  in_portable = True
+                  continue
+              if in_portable and re.match(r"^  [A-Za-z0-9_-]+:\s*$", line):
+                  break
+              if in_portable:
+                  portable_lines.append(line)
+
+          unknown_uses: list[str] = []
+          unknown_choco: list[str] = []
+          for line in portable_lines:
+              stripped = line.strip()
+              if not stripped or stripped.startswith("#"):
+                  continue
+              um = re.match(r"^(?:-\s*)?uses:\s*['\"]?([^\s'\"#]+)", stripped)
+              if um:
+                  action_ref = um.group(1).split("@", 1)[0]
+                  if action_ref not in known_uses and action_ref not in unknown_uses:
+                      unknown_uses.append(action_ref)
+              cm = re.search(r"\bchoco\s+install\b([^\n#&|;]+)", stripped, re.IGNORECASE)
+              if cm:
+                  for tok in cm.group(1).split():
+                      if tok.startswith("-"):
+                          continue
+                      pkg = tok.strip("\"'")
+                      if pkg and pkg.lower() not in known_choco and pkg not in unknown_choco:
+                          unknown_choco.append(pkg)
+
+          parts: list[str] = []
+          if unknown_uses:
+              parts.append("uses=" + ", ".join(unknown_uses))
+          if unknown_choco:
+              parts.append("choco=" + ", ".join(unknown_choco))
+          print("; ".join(parts))
+          PY
+          )
+          if [ -n "$UPSTREAM_DRIFT" ]; then
+            echo "::warning::Upstream build_windows.yml (windows_portable) has unhandled dependencies: ${UPSTREAM_DRIFT}"
+            echo "> [!WARNING] Upstream \`build_windows.yml\` (\`windows_portable\`) added unhandled entries: \`${UPSTREAM_DRIFT}\`" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
           SUBMODULES_JSON=$(python3 - "$TARGET_REPO" "$COMMIT_SHA" "$TREE_TMP" "$GITMOD_TMP" <<'PY'
           import configparser
           import json
@@ -243,7 +321,7 @@ jobs:
           print(json.dumps(submodules, separators=(",", ":")))
           PY
           )
-          rm -f "$WF_TMP" "$TREE_TMP" "$GITMOD_TMP"
+          rm -f "$WF_TMP" "$TREE_TMP" "$GITMOD_TMP" "$SETUP_TMP"
 
           if [ -n "$INPUT_QT_VERSION" ]; then
             QT_VERSION="$INPUT_QT_VERSION"
@@ -360,6 +438,7 @@ jobs:
             echo "qt_version=${QT_VERSION}"
             echo "qt_modules=${QT_MODULES}"
             echo "qt_modules_hash=${QT_MODULES_HASH}"
+            echo "portableapps_launcher_url=${PORTABLEAPPS_LAUNCHER_URL}"
             echo "dist_enabled=${DIST_ENABLED}"
             echo "total_nodes=${TOTAL_NODES}"
             echo "coordinator_count=${COORDINATOR_COUNT}"
@@ -646,6 +725,7 @@ jobs:
           BRANCH_SLUG: ${{ needs.prepare.outputs.branch_slug }}
           SHORT_SHA: ${{ needs.prepare.outputs.short_sha }}
           QT_VERSION: ${{ needs.prepare.outputs.qt_version }}
+          PORTABLEAPPS_LAUNCHER_URL: ${{ needs.prepare.outputs.portableapps_launcher_url }}
           IS_PRIMARY: ${{ steps.elect.outputs.is_primary }}
           DIST_ENABLED: ${{ needs.prepare.outputs.dist_enabled }}
           EXPECTED_WORKERS: ${{ needs.prepare.outputs.worker_count }}
@@ -673,6 +753,7 @@ jobs:
           cp ./_ci/scripts/shard_sync.py "${RUNNER_TEMP}/shard_sync.py"
           cp ./_ci/scripts/cmake_skeleton_cache.py "${RUNNER_TEMP}/cmake_skeleton_cache.py"
           cp ./_ci/scripts/upstream_cmake_configure.py "${RUNNER_TEMP}/upstream_cmake_configure.py"
+          cp ./_ci/scripts/upstream_setup.py "${RUNNER_TEMP}/upstream_setup.py"
           cp ./_ci/scripts/fbuild_delta_cache.py "${RUNNER_TEMP}/fbuild_delta_cache.py"
 
           # Snapshot pure base FASTBuild files before overlaying any branch delta cache.
@@ -818,7 +899,7 @@ jobs:
                 mkdir -p "${TOOLS_POSIX}/portableappslauncher"
                 curl -fsSL "${CURL_TIMEOUT_OPTS[@]}" --retry 3 --retry-delay 2 \
                   -o "${TEMP_POSIX}/portableappslauncher.zip" \
-                  "https://s3.amazonaws.com/utils.musescore.org/portableappslauncher.zip"
+                  "${PORTABLEAPPS_LAUNCHER_URL}"
                 7z x -y "${TEMP_POSIX}/portableappslauncher.zip" "-o$(cygpath -w "${TOOLS_POSIX}/portableappslauncher")" >/dev/null
               ) &
               PID_PA=$!
@@ -936,6 +1017,8 @@ jobs:
 
           # Wait for all parallel download/build/discovery tasks.
           wait "$PID_MS"
+          python3 "${RUNNER_TEMP}/upstream_setup.py" --mode run --repo-dir . &
+          PID_SETUP_BAT=$!
           for idx in "${!SUB_PIDS[@]}"; do
             wait "${SUB_PIDS[$idx]}"
             sub_path="${SUB_PATHS[$idx]}"
@@ -944,6 +1027,7 @@ jobs:
             mkdir -p "$(dirname "$sub_path")"
             mv "$sub_tmp" "$sub_path"
           done
+          wait "$PID_SETUP_BAT"
           wait "$PID_TOOLS"
           if [ -n "$PID_SKEL" ]; then
             wait "$PID_SKEL" || true

@@ -57,7 +57,11 @@ def _is_config_file(rel_posix: str, filename: str) -> bool:
     rel_low = rel_posix.lower()
     if low == "cmakelists.txt":
         return True
-    if rel_low in ("ninja_build.sh", "buildscripts/ci/windows/build.bat"):
+    if rel_low in (
+        "ninja_build.sh",
+        "buildscripts/ci/windows/build.bat",
+        "buildscripts/ci/windows/setup.bat",
+    ):
         return True
     for suffix in CONFIG_SUFFIXES:
         if low.endswith(suffix):

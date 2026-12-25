@@ -60,6 +60,10 @@ class TestCMakeSkeletonCache(unittest.TestCase):
                 fh.write("SET FOO=1\n")
             h7 = cmake_skeleton_cache.compute_cmake_config_hash(tmp, ["qt=6.11.2"])
             self.assertNotEqual(h6, h7)
+            with open(os.path.join(tmp, "buildscripts", "ci", "windows", "setup.bat"), "w", encoding="utf-8") as fh:
+                fh.write("choco install -y demo\n")
+            h8 = cmake_skeleton_cache.compute_cmake_config_hash(tmp, ["qt=6.11.2"])
+            self.assertNotEqual(h7, h8)
 
     def test_save_and_restore_patches_build_number_revision_and_install_extras(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
