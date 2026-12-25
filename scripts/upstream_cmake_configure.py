@@ -6,11 +6,13 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
+import xml.etree.ElementTree as ET
 
 
 FASTBUILD_OVERRIDE_KEYS = {
@@ -21,6 +23,8 @@ FASTBUILD_OVERRIDE_KEYS = {
     "CMAKE_FASTBUILD_USE_LIGHTCACHE",
     "CMAKE_FASTBUILD_DISABLE_OUTPUT_PRECHECK_EXEC",
 }
+
+EMBEDDED_MANIFEST_RE = re.compile(rb"<assembly[\s\S]{0,16384}?</assembly>")
 
 
 def is_configure_invocation(args: list[str]) -> bool:
@@ -79,6 +83,7 @@ def rewrite_cmake_args(
     """Rewrite upstream Ninja CMake args to FASTBuild and apply FASTBuild overrides."""
     rewritten: list[str] = []
     replaced_generator = False
+    existing_exe_linker_flags: list[str] = []
     i = 0
     while i < len(args):
         arg = args[i]
@@ -95,6 +100,13 @@ def rewrite_cmake_args(
 
         key = _extract_define_key(arg)
         if key in FASTBUILD_OVERRIDE_KEYS:
+            i += 1
+            continue
+        if linker_path and key == "CMAKE_EXE_LINKER_FLAGS":
+            normalized = _normalize_define_arg(arg)
+            val = normalized.split("=", 1)[1].strip()
+            if val:
+                existing_exe_linker_flags.append(val)
             i += 1
             continue
 
@@ -116,8 +128,102 @@ def rewrite_cmake_args(
     )
     if linker_path:
         rewritten.append(f"-DCMAKE_LINKER={linker_path}")
+        # Prevent lld-link from synthesizing an asm.v1 trustInfo that corrupts merged manifests (ms_asmv1:level).
+        merged_flags = " ".join(existing_exe_linker_flags)
+        if "/manifestuac:no" not in merged_flags.lower():
+            merged_flags = (merged_flags + " /MANIFESTUAC:NO").strip()
+        rewritten.append(f"-DCMAKE_EXE_LINKER_FLAGS={merged_flags}")
 
     return rewritten
+
+
+def validate_embedded_manifest_bytes(exe_bytes: bytes) -> str:
+    """Validate the embedded Windows SxS manifest in an executable binary and return its XML."""
+    matches = EMBEDDED_MANIFEST_RE.findall(exe_bytes)
+    if not matches:
+        raise ValueError("No embedded <assembly> manifest found in executable")
+
+    # Validate the last embedded manifest block (RT_MANIFEST resource).
+    manifest_xml = matches[-1].decode("utf-8", errors="strict")
+    if "ms_asmv1:" in manifest_xml:
+        raise ValueError("Corrupt lld-link manifest detected (contains invalid 'ms_asmv1:' namespace prefix)")
+
+    try:
+        root = ET.fromstring(manifest_xml)
+    except ET.ParseError as exc:
+        raise ValueError(f"Embedded manifest is not well-formed XML: {exc}") from exc
+
+    exec_levels = [el for el in root.iter() if el.tag.endswith("requestedExecutionLevel")]
+    if not exec_levels:
+        raise ValueError("Embedded manifest is missing requestedExecutionLevel element")
+    for el in exec_levels:
+        if "level" not in el.attrib:
+            raise ValueError(
+                f"requestedExecutionLevel is missing unprefixed 'level' attribute (got {list(el.attrib.keys())})"
+            )
+
+    return manifest_xml
+
+
+def cmd_fix_manifests(build_dir: str) -> int:
+    """Re-embed CMake-generated .exe.manifest files via Windows SDK mt.exe and validate them."""
+    root_dir = os.path.abspath(build_dir)
+    pairs: list[tuple[str, str]] = []
+    for dirpath, dirnames, filenames in os.walk(root_dir):
+        dirnames.sort()
+        for fname in sorted(filenames):
+            if not fname.lower().endswith(".exe.manifest"):
+                continue
+            manifest_path = os.path.join(dirpath, fname)
+            exe_path = manifest_path[: -len(".manifest")]
+            if os.path.isfile(exe_path):
+                pairs.append((exe_path, manifest_path))
+
+    if not pairs:
+        print(f"No paired .exe/.exe.manifest files found under {root_dir}.")
+        return 0
+
+    mt_exe = shutil.which("mt.exe") or shutil.which("mt")
+    if not mt_exe:
+        print("::error::mt.exe not found on PATH; cannot embed Windows SxS manifest", file=sys.stderr)
+        return 1
+
+    for exe_path, manifest_path in pairs:
+        print(f"Embedding manifest via mt.exe: {manifest_path} -> {exe_path}", flush=True)
+        res = subprocess.run(
+            [mt_exe, "-nologo", "-manifest", manifest_path, f"-outputresource:{exe_path};1"],
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode != 0:
+            print(f"::error::mt.exe failed for {exe_path}:\n{res.stdout}\n{res.stderr}", file=sys.stderr)
+            return res.returncode
+
+        with tempfile.NamedTemporaryFile(prefix="sxs-check-", suffix=".xml", delete=False) as tf:
+            extracted_xml_path = tf.name
+        try:
+            ext = subprocess.run(
+                [mt_exe, "-nologo", f"-inputresource:{exe_path};#1", f"-out:{extracted_xml_path}"],
+                capture_output=True,
+                text=True,
+            )
+            if ext.returncode != 0:
+                print(f"::error::mt.exe -inputresource failed for {exe_path}:\n{ext.stdout}\n{ext.stderr}", file=sys.stderr)
+                return ext.returncode
+            with open(extracted_xml_path, "rb") as fh:
+                manifest_bytes = fh.read()
+        finally:
+            if os.path.exists(extracted_xml_path):
+                os.remove(extracted_xml_path)
+
+        try:
+            manifest_xml = validate_embedded_manifest_bytes(manifest_bytes)
+        except ValueError as exc:
+            print(f"::error::Manifest validation failed for {exe_path}: {exc}", file=sys.stderr)
+            return 1
+        print(f"Verified valid Windows SxS RT_MANIFEST #1 in {exe_path} ({len(manifest_xml)} bytes)", flush=True)
+
+    return 0
 
 
 def _to_bash_path(path: str) -> str:
@@ -226,6 +332,7 @@ def _run_direct_fallback(
     ]
     if linker_path:
         cmd.append(f"-DCMAKE_LINKER={linker_path}")
+        cmd.append("-DCMAKE_EXE_LINKER_FLAGS=/MANIFESTUAC:NO")
     print("Upstream build.bat not found; running direct FASTBuild CMake configure fallback.", flush=True)
     res = subprocess.run(cmd, cwd=build_dir)
     return res.returncode
@@ -326,8 +433,9 @@ def parse_args(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
         own_argv = argv
 
     parser = argparse.ArgumentParser(description="Inherit upstream MuseScore CMake flags for FASTBuild.")
-    parser.add_argument("--mode", required=True, choices=["configure", "shim-cmake"])
+    parser.add_argument("--mode", required=True, choices=["configure", "shim-cmake", "fix-manifests"])
     parser.add_argument("--repo-dir", default=".")
+    parser.add_argument("--build-dir", default=".")
     parser.add_argument("--real-cmake", default="")
     parser.add_argument("--marker-file", default="")
     parser.add_argument("--build-number", default="")
@@ -342,6 +450,8 @@ def main(argv: list[str] | None = None) -> int:
     args, forwarded = parse_args(sys.argv[1:] if argv is None else argv)
     if args.mode == "shim-cmake":
         return cmd_shim_cmake(args, forwarded)
+    if args.mode == "fix-manifests":
+        return cmd_fix_manifests(args.build_dir)
     return cmd_configure(args)
 
 
